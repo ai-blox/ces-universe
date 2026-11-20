@@ -1,0 +1,12 @@
+[Unit]
+Description=Set CPU and DDR governors to performance (low-latency inference)
+After=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "for p in /sys/devices/system/cpu/cpufreq/policy*; do echo performance > $p/scaling_governor; done; echo performance > /sys/class/devfreq/dmc/governor"
+ExecStop=/bin/sh -c "for p in /sys/devices/system/cpu/cpufreq/policy*; do echo schedutil > $p/scaling_governor; done; echo dmc_ondemand > /sys/class/devfreq/dmc/governor"
+
+[Install]
+WantedBy=multi-user.target

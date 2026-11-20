@@ -1,0 +1,19 @@
+{
+  "generate_config": false,
+  "config_format": "toml",
+  "cli_args": null,
+  "input": "/home/ubuntu/voyager-sdk/hand_models/handpose_estimation_mediapipe_2023feb.onnx",
+  "imageset": null,
+  "transform": null,
+  "config": "/home/ubuntu/voyager-sdk/hand_models/compile_test/conf.json",
+  "quantize_only": false,
+  "overwrite": true,
+  "dataset_len": 20,
+  "seed": null,
+  "input_shape": null,
+  "output": "/home/ubuntu/voyager-sdk/hand_models/compile_test",
+  "input_data_layout": "NHWC",
+  "log_level": "INFO",
+  "color_format": "RGB",
+  "imreader_backend": "PIL"
+}

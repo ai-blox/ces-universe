@@ -1,0 +1,7 @@
+{
+  "status": "TOP_LEVEL_QUANTIZE_ERROR",
+  "target": "",
+  "error_msg": "",
+  "quantization_time_s": -1,
+  "compilation_time_s": -1
+}

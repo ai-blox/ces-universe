@@ -1,0 +1,7 @@
+ssh root@192.168.7.138
+pwd: AxeRoot2025
+#go into the running container
+docker exec -ti c50ad220ab59 /bin/bash
+source venv/bin/activate
+./inference.py --aipu-cores 4 yolo26spose-coco-onnx usb:2:640x480@30 usb:0:640x480@30 usb:4:640x480@30
+

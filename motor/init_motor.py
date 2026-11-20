@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""init_motor: interactive setup tool for the RMD-L-4015 (RS485).
+
+  - shows / changes the motor ID
+  - jogs the motor in small steps with the arrow keys
+  - stores the current position as the UPPER or LOWER position limit
+    (0x20 index 0x06 / 0x07, saved in the motor's flash)
+
+Limits are also saved to motor_limits.json (the motor can't report them back),
+which limited_motor.py uses. The file holds one entry per motor ID
+({"motors": {"2": {...}, "3": {...}}}); a save only touches the entry of the motor
+being set up, the other motors' limits are kept.
+
+Several motors on one bus: the ID is changed with 0x20/0x05 addressed to this motor
+only (power-cycle the motor afterwards), never with the 0x79 broadcast, which would
+give EVERY motor on the bus the new ID. Without --id the bus is scanned; if more than
+one motor answers, --id is required.
+
+Broadcast off: at start the motor's CAN ID filter is enabled (0x20/0x02 = 1, flash, active
+after a power cycle), so it ignores 0x300 broadcast frames. With 2+ motors such a frame
+makes them answer each other forever and floods the bus (seen 2026-11-20).
+Lost CAN replies (a few % with several motors) don't abort the --auto climb: the motor is
+only stopped when it does not answer for --comm-timeout seconds.
+
+--auto: automatic setup without the curses UI
+  1. motor off (shaft free): move it by hand to the bottom, press Enter
+  2. that point is written to ROM as the motor zero (0x64 + reset) = LOWER limit 0 deg
+  3. slow speed upward until the torque current exceeds --max-current (or the shaft
+     stalls) = it hit something; stop, back off --backoff deg, that is the UPPER limit
+
+Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
+        python3 init_motor.py --port can0 --auto [--max-current 0.5] [--speed 30]
+"""
+import argparse
+import curses
+import json
+import os
+import time
+
+from rmd import RMDMotor
+
+LIMITS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "motor_limits.json")
+STEPS = [0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 45.0, 90.0]
+JOG_SPEED_DPS = 60
+NO_LIMIT_POS = 2**31 - 1     # raw int32 extremes used to "remove" the limits
+NO_LIMIT_NEG = -(2**31)
+
+HELP = [
+    "UP / DOWN   jog + / - one step         LEFT / RIGHT  smaller / bigger step",
+    "u  set UPPER limit at current angle     d  set LOWER limit at current angle",
+    "r  remove both limits (to widen them)   i  change motor ID",
+    "s  stop (hold position)                 o  motor off (free shaft)     q  quit",
+]
+
+
+def load_all_limits(path=None) -> dict:
+    """{motor_id: {"lower_deg", "upper_deg", "written_at"}} from the limits file.
+    Also reads the old single-motor format ({"motor_id": N, "lower_deg": ...})."""
+    try:
+        with open(path or LIMITS_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if "motors" in data:
+        return {int(k): v for k, v in data["motors"].items()}
+    if "lower_deg" in data or "upper_deg" in data:      # old format: one motor
+        entry = {k: v for k, v in data.items() if k != "motor_id"}
+        return {int(data.get("motor_id", 1)): entry}
+    return {}
+
+
+def save_motor_limits(motor_id: int, entry, path=None):
+    """Store (or with entry=None remove) the limits of ONE motor; other motors are kept.
+    Re-reads the file right before writing so nothing written meanwhile is lost."""
+    path = path or LIMITS_FILE
+    allm = load_all_limits(path)
+    if entry is None:
+        allm.pop(motor_id, None)
+    else:
+        allm[motor_id] = entry
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"motors": {str(k): allm[k] for k in sorted(allm)}}, f, indent=2)
+    os.replace(tmp, path)
+
+
+def get_limits(motor_id=None, path=None):
+    """(motor_id, entry) for the scripts that use the limits. motor_id=None picks the
+    only motor in the file; raises ValueError if missing/ambiguous/incomplete."""
+    path = path or LIMITS_FILE
+    allm = load_all_limits(path)
+    if motor_id is None:
+        if len(allm) != 1:
+            raise ValueError(f"{path} has limits for motor IDs {sorted(allm) or 'none'}; pass --id")
+        motor_id = next(iter(allm))
+    entry = allm.get(motor_id)
+    if not entry or "lower_deg" not in entry or "upper_deg" not in entry:
+        raise ValueError(f"{path} has no complete limits for motor ID {motor_id} "
+                         f"(have: {sorted(allm) or 'none'}); run init_motor.py --id {motor_id}")
+    return motor_id, entry
+
+
+class App:
+    def __init__(self, scr, motor: RMDMotor):
+        self.scr = scr
+        self.m = motor
+        self.step_i = STEPS.index(1.0)
+        self.msg = "Ready."
+        self.limits = load_all_limits().get(motor.id, {})
+        self.model = motor.read_model()
+        self.exit_msg = None
+
+    # --- ui helpers ------------------------------------------------------
+    def put(self, y, x, text, attr=0):
+        h, w = self.scr.getmaxyx()
+        if 0 <= y < h:
+            self.scr.addnstr(y, x, text, max(0, w - x - 1), attr)
+
+    def ask(self, question) -> str:
+        """Blocking one-line prompt at the bottom. Returns the typed string."""
+        h, _ = self.scr.getmaxyx()
+        curses.echo()
+        self.scr.timeout(-1)
+        self.scr.move(h - 1, 0)
+        self.scr.clrtoeol()
+        self.put(h - 1, 0, question + " ", curses.A_BOLD)
+        self.scr.refresh()
+        try:
+            ans = self.scr.getstr().decode(errors="ignore").strip()
+        finally:
+            curses.noecho()
+            self.scr.timeout(100)
+        return ans
+
+    def confirm(self, question) -> bool:
+        return self.ask(question + " (y/n)").lower().startswith("y")
+
+    def fmt_limit(self, key):
+        v = self.limits.get(key)
+        return "not set" if v is None else f"{v:.2f} deg"
+
+    def draw(self):
+        self.scr.erase()
+        try:
+            st = self.m.read_state()
+            multi = self.m.read_multi_turn_angle()
+            single = self.m.read_single_turn_angle()
+            stat = self.m.read_status()
+            live = (f"angle {multi:11.2f} deg   (single-turn {single:6.2f})   "
+                    f"speed {st.speed_dps:5d} dps   iq {st.current_a:5.2f} A")
+            info = (f"model {self.model}   ID {self.m.id}   {stat.voltage_v:.1f} V   "
+                    f"{stat.temperature_c} C   error 0x{stat.error_code:04X}")
+        except Exception as e:  # keep the UI alive on a missed frame
+            live, info = f"read error: {e}", ""
+        self.put(0, 0, "init_motor - RMD-L-4015 setup", curses.A_BOLD)
+        self.put(1, 0, info)
+        self.put(3, 0, live, curses.A_BOLD)
+        self.put(4, 0, f"step {STEPS[self.step_i]:g} deg   jog speed {JOG_SPEED_DPS} dps")
+        self.put(6, 0, f"UPPER limit: {self.fmt_limit('upper_deg')}")
+        self.put(7, 0, f"LOWER limit: {self.fmt_limit('lower_deg')}   "
+                       f"(limits file has IDs {sorted(load_all_limits())})")
+        for i, line in enumerate(HELP):
+            self.put(9 + i, 0, line)
+        self.put(14, 0, self.msg, curses.A_REVERSE)
+        self.scr.refresh()
+
+    # --- actions ---------------------------------------------------------
+    def jog(self, sign):
+        step = STEPS[self.step_i] * sign
+        self.m.move_relative(step, JOG_SPEED_DPS)
+        self.msg = f"jog {step:+g} deg"
+
+    def set_limit(self, which):
+        here = self.m.wait_until_still(timeout=3)
+        key = "upper_deg" if which == "upper" else "lower_deg"
+        other = self.limits.get("lower_deg" if which == "upper" else "upper_deg")
+        if other is not None and ((which == "upper" and here <= other) or
+                                  (which == "lower" and here >= other)):
+            self.msg = f"refused: {which} limit {here:.2f} must be on the right side of {other:.2f}"
+            return
+        if not self.confirm(f"Write {which.upper()} limit = {here:.2f} deg to motor flash?"):
+            self.msg = "cancelled"
+            return
+        if which == "upper":
+            self.m.set_max_positive_angle(here)
+        else:
+            self.m.set_max_negative_angle(here)
+        self.limits[key] = round(here, 2)
+        self.limits["written_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        save_motor_limits(self.m.id, self.limits)
+        self.msg = f"{which.upper()} limit set to {here:.2f} deg (saved to motor + {os.path.basename(LIMITS_FILE)})"
+
+    def remove_limits(self):
+        if not self.confirm("Remove both position limits (write max range to flash)?"):
+            self.msg = "cancelled"
+            return
+        self.m.function_control(0x06, NO_LIMIT_POS)
+        self.m.function_control(0x07, NO_LIMIT_NEG)
+        self.limits.pop("upper_deg", None)
+        self.limits.pop("lower_deg", None)
+        save_motor_limits(self.m.id, None)
+        self.msg = "limits removed"
+
+    def change_id(self):
+        old = self.m.id
+        ans = self.ask(f"Current ID {old}. New ID (1-32, empty = cancel):")
+        if not ans:
+            self.msg = "cancelled"
+            return
+        try:
+            new = int(ans)
+            if not 1 <= new <= 32:
+                raise ValueError
+        except ValueError:
+            self.msg = f"invalid ID '{ans}'"
+            return
+        if new == old:
+            self.msg = "same ID, nothing to do"
+            return
+        on_bus = self.m.scan_ids()
+        if new in on_bus:
+            self.msg = f"refused: ID {new} is already used by another motor on the bus {on_bus}"
+            return
+        if not self.confirm(f"Set ID of THIS motor {old} -> {new} (flash; other motors untouched)?"):
+            self.msg = "cancelled"
+            return
+        try:
+            self.m.set_id(new)             # 0x20/0x05, addressed to this motor only
+        except (TimeoutError, IOError) as e:
+            self.msg = f"ID write failed ({e}); nothing changed, try again"
+            return
+        how = "power-cycle the motor to activate it"
+        entry = load_all_limits().get(old)
+        if entry:                          # the limits belong to the physical motor
+            save_motor_limits(new, entry)
+            save_motor_limits(old, None)
+        self.exit_msg = (f"motor ID {old} -> {new} written ({how}); limits entry moved to ID {new}. "
+                         f"Next time: init_motor.py --id {new}")
+
+    def run(self):
+        curses.curs_set(0)
+        self.scr.timeout(100)   # refresh display ~10x/s
+        actions = {
+            curses.KEY_UP: lambda: self.jog(+1),
+            curses.KEY_DOWN: lambda: self.jog(-1),
+            ord("u"): lambda: self.set_limit("upper"),
+            ord("d"): lambda: self.set_limit("lower"),
+            ord("r"): self.remove_limits,
+            ord("i"): self.change_id,
+        }
+        while not self.exit_msg:
+            self.draw()
+            k = self.scr.getch()
+            if k == -1:
+                continue
+            try:
+                if k in (ord("q"), 27):
+                    self.m.safe_stop()
+                    return
+                elif k == curses.KEY_LEFT:
+                    self.step_i = max(0, self.step_i - 1)
+                elif k == curses.KEY_RIGHT:
+                    self.step_i = min(len(STEPS) - 1, self.step_i + 1)
+                elif k == ord("s"):
+                    self.m.stop()
+                    self.msg = "stopped (holding)"
+                elif k == ord("o"):
+                    self.m.off()
+                    self.msg = "motor off (shaft free)"
+                elif k in actions:
+                    actions[k]()
+            except Exception as e:
+                self.msg = f"error: {e}"
+        try:
+            self.m.safe_stop()          # left the loop after an ID change: hold position
+        except Exception:
+            pass
+
+
+def auto_setup(m: RMDMotor, a):
+    """--auto: zero by hand at the bottom, then find the top by driving into it."""
+    print(f"model {m.read_model()}  ID {m.id}  {m.read_status()}")
+    m.off()
+    input("Motor OFF, shaft is free. Move it by hand to the bottom (zero) position, then press Enter...")
+    print("writing current position to ROM as motor zero (0x64) and resetting the motor...")
+    m.set_zero()
+    zero = m.read_multi_turn_angle()
+    print(f"multi-turn angle after reset: {zero:.2f} deg")
+    if abs(zero) > 1.0:
+        raise SystemExit(f"zero did not take effect (angle {zero:.2f}); aborting, nothing moved")
+    m.set_max_negative_angle(zero)
+    limits = {"lower_deg": round(zero, 2)}
+
+    print(f"moving up at {a.speed} dps until current > {a.max_current} A "
+          f"(max travel {a.max_travel} deg, Ctrl+C stops)")
+    hit, reason = None, ""
+    t0 = last_ok = time.time()
+    slow_since = None
+    lost = 0
+    try:
+        while True:
+            try:
+                st = m.set_speed(a.speed)      # every speed command returns the live state
+                pos = m.read_multi_turn_angle()
+                last_ok = time.time()
+            except (TimeoutError, IOError) as e:
+                # lost CAN reply (already retried in rmd): keep going unless the motor has
+                # been silent too long - it keeps running at the last speed meanwhile
+                lost += 1
+                if time.time() - last_ok > a.comm_timeout:
+                    reason = f"no answer from the motor for {a.comm_timeout} s ({e})"
+                    break
+                slow_since = None              # no stall verdict across a gap
+                continue
+            t = time.time() - t0
+            if t > a.grace:                    # ignore the start-up acceleration current
+                if abs(st.current_a) >= a.max_current:
+                    hit, reason = pos, f"current {st.current_a:.2f} A"
+                    break
+                if abs(st.speed_dps) < 0.2 * a.speed:
+                    slow_since = slow_since or time.time()
+                    if time.time() - slow_since > 0.3:
+                        hit, reason = pos, f"stalled (speed {st.speed_dps} dps, {st.current_a:.2f} A)"
+                        break
+                else:
+                    slow_since = None
+            if pos - zero > a.max_travel:
+                reason = f"no obstacle within {a.max_travel} deg"
+                break
+            print(f"\r  {pos - zero:9.2f} deg  {st.speed_dps:5d} dps  {st.current_a:5.2f} A", end="", flush=True)
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        reason = "interrupted"
+    finally:
+        if not m.safe_stop():
+            print("\nWARNING: stop NOT confirmed by the motor - cut its power if it still moves")
+    print()
+    if lost:
+        print(f"({lost} lost CAN exchanges during the climb, tolerated)")
+    if hit is None:
+        raise SystemExit(f"stopped: {reason}; upper limit NOT set (lower = zero is saved in the motor)")
+
+    upper = round(hit - a.backoff, 2)
+    print(f"hit at {hit - zero:.2f} deg ({reason}); backing off {a.backoff} deg")
+    m.move_absolute(upper, max(1, int(a.speed)))
+    m.wait_until_still(timeout=5)
+    m.safe_stop()
+    if upper <= zero:
+        raise SystemExit(f"upper limit {upper:.2f} is not above zero; limits NOT saved")
+    m.set_max_positive_angle(upper)
+    limits.update(upper_deg=upper, written_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    save_motor_limits(m.id, limits)
+    print(f"limits: lower {zero:.2f}, upper {upper:.2f} deg (range {upper - zero:.2f}) "
+          f"-> motor flash + {os.path.basename(LIMITS_FILE)}. Motor holding at the upper limit.")
+
+
+def main():
+    global LIMITS_FILE
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", default="can0", help="can0 (SocketCAN) or /dev/ttyUSB0 (RS485)")
+    ap.add_argument("--baud", type=int, default=115200)
+    ap.add_argument("--id", type=int,
+                    help="motor ID (default: scan the bus; required if several motors answer)")
+    ap.add_argument("--limits", default=LIMITS_FILE,
+                    help="limits JSON (default motor_limits.json; holds all motors, keyed by ID)")
+    ap.add_argument("--auto", action="store_true", help="automatic zero + find-the-top setup")
+    ap.add_argument("--max-current", type=float, default=0.5,
+                    help="--auto: torque current (A) that means 'hit an object' (default 0.5)")
+    ap.add_argument("--speed", type=float, default=30, help="--auto: upward speed in dps (default 30)")
+    ap.add_argument("--max-travel", type=float, default=5000,
+                    help="--auto: stop if nothing is hit within this many deg (default 5000)")
+    ap.add_argument("--backoff", type=float, default=2.0,
+                    help="--auto: deg to back off from the hit point = upper limit (default 2)")
+    ap.add_argument("--comm-timeout", type=float, default=0.5,
+                    help="--auto: stop if the motor doesn't answer for this many s (default 0.5)")
+    ap.add_argument("--no-can-filter", action="store_true",
+                    help="don't enable the CAN ID filter (broadcast ignore) at start")
+    ap.add_argument("--grace", type=float, default=0.3,
+                    help="--auto: s at start where current/stall are ignored (default 0.3)")
+    a = ap.parse_args()
+    LIMITS_FILE = a.limits
+
+    m = RMDMotor(a.port, a.id or 1, a.baud)
+    try:
+        if a.id is None:
+            found = m.scan_ids()
+            if len(found) != 1:
+                raise SystemExit(f"motors answering on {a.port}: {found or 'none'}; "
+                                 f"pass --id N to pick one")
+            m.id = found[0]
+        elif a.id not in m.scan_ids([a.id]):
+            raise SystemExit(f"motor ID {a.id} does not answer on {a.port}")
+        if m.can and not a.no_can_filter:
+            m.set_can_filter(True)
+            print(f"motor {m.id}: CAN ID filter on (ignores 0x300 broadcasts; active after power cycle)")
+        if a.auto:
+            try:
+                auto_setup(m, a)
+            finally:
+                m.safe_stop()
+            return
+        app = None
+
+        def ui(scr):
+            nonlocal app
+            app = App(scr, m)
+            app.run()
+        curses.wrapper(ui)
+        if app and app.exit_msg:
+            print(app.exit_msg)
+    finally:
+        m.close()
+
+
+if __name__ == "__main__":
+    main()
