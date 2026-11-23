@@ -30,6 +30,40 @@ sshpass -p '<pwd>' scp /tmp/app.tgz $H:/tmp/
 sshpass -p '<pwd>' ssh $H "docker cp /tmp/app.tgz $C:/tmp/ && docker exec $C tar xzf /tmp/app.tgz -C $D"
 ```
 
+## Metis models: pose + objects + depth
+
+By default the app runs the parallel network `pose-dets-depth` (`models/pose-dets-depth.yaml`):
+`yolo26spose-coco-onnx` (pose), `yolo26s-coco-onnx` (80 COCO classes) and
+`fastdepth-nyudepthv2-onnx` (monocular depth, 224x224, metres), 1 AIPU core each, all on the
+full frame. One camera at 640x480 runs at 30 fps. `--network pose-det-depth` uses yolo26n instead
+(same fps, but on our lab scene it found almost nothing where yolo26s finds chairs and the screen).
+
+It reuses the single-model builds (compiled for 1 core), so nothing is recompiled. Install / reinstall:
+
+```bash
+# each model must have been run once on its own first (e.g. ./inference.py yolo26n-coco-onnx usb:0)
+N=pose-dets-depth
+scp models/$N.yaml tools/metis/link_builds.sh root@192.168.7.137:/tmp/
+ssh root@192.168.7.137 "docker cp /tmp/$N.yaml Voyager-SDK:/tmp/ && docker cp /tmp/link_builds.sh Voyager-SDK:/tmp/ && docker exec Voyager-SDK bash /tmp/link_builds.sh $N"
+```
+
+JSON additions: `objects` (`label`, `class_id`, `score`, `box`, `depth_m`), `depth`
+(`size`, `min_m`, `max_m`, `center_m`) and `depth_m` per person (median depth of the box centre).
+FastDepth was trained indoors (NYU, up to ~10 m); its distances are rough and relative.
+Flags: `--det-min-score`, `--no-det-persons`, `--depth-max` (m mapped to 255 in the viewer image),
+`--network yolo26spose-coco-onnx` to go back to pose only.
+Viewer: camera view with dashed object boxes + distances, and a depth view (near = red, far = blue,
+hover for the distance at the cursor); "objects", "objects: persons" and "depth" checkboxes.
+
+## Autostart at boot
+
+`tools/autostart/axelera-autostart.service` (installed in `/etc/systemd/system/`, enabled) runs
+`/etc/axelera/axelera-autostart.sh` (`/usr` is read-only on the board): `xhost +local:` as `antelao`,
+`docker start Voyager-SDK` (or `start_axelera.py ... --detach` if the container does not exist), then
+`pose_json_stream.py --sources usb:0:640x480@30 --min-score 0.4 --port 8080 --quiet` in the container.
+Logs: `journalctl -u axelera-autostart -f`. Stop it before running the app by hand (port 8080):
+`systemctl stop axelera-autostart`. Disable: `systemctl disable --now axelera-autostart`.
+
 ## Run (inside the container)
 
 ```bash

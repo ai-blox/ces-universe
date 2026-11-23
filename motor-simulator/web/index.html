@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Motor Simulator</title>
+<style>
+ :root{--bg:#0e1116;--panel:#161b22;--line:#2a313c;--fg:#d8dee9;--dim:#8b95a5;--acc:#5ec8f2;--ok:#5fd38d;--bad:#f2695e}
+ *{box-sizing:border-box}
+ html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:13px/1.4 system-ui,sans-serif;overflow:hidden}
+ #view{position:fixed;inset:0;right:340px}
+ #panel{position:fixed;top:0;right:0;bottom:0;width:340px;background:var(--panel);border-left:1px solid var(--line);
+        overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+ h1{font-size:15px;margin:0}
+ h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:0 0 6px}
+ .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+ .stat{display:flex;justify-content:space-between;color:var(--dim)} .stat b{color:var(--fg);font-weight:500;font-variant-numeric:tabular-nums}
+ .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:6px}
+ .dot.on{background:var(--ok)}
+ button{background:#222a35;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:5px 9px;font:inherit;cursor:pointer}
+ button:hover{border-color:var(--acc)} button.active{background:var(--acc);color:#000;border-color:var(--acc)}
+ label{user-select:none;cursor:pointer}
+ input[type=range]{width:100%}
+ #sel{border:1px solid var(--line);border-radius:6px;padding:8px 10px;min-height:60px}
+ #sel .id{font:600 16px ui-monospace,monospace;color:var(--acc)}
+ #sel .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:6px 0;color:var(--dim)} #sel .kv b{color:var(--fg);font-weight:500}
+ table{width:100%;border-collapse:collapse;font:12px ui-monospace,monospace}
+ th{text-align:left;color:var(--dim);font-weight:500;position:sticky;top:0;background:var(--panel)}
+ td,th{padding:2px 4px;border-bottom:1px solid #1f252e}
+ td.n{text-align:right;font-variant-numeric:tabular-nums}
+ tr{cursor:pointer} tr:hover td{background:#1d2430} tr.sel td{background:#1f3442}
+ .bar{height:6px;background:#222a35;border-radius:3px;overflow:hidden;min-width:50px} .bar i{display:block;height:100%;background:var(--acc)}
+ .sw{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:4px;vertical-align:middle}
+ #tip{position:fixed;pointer-events:none;background:#000c;border:1px solid var(--line);border-radius:4px;padding:4px 7px;
+      font:12px ui-monospace,monospace;white-space:pre;display:none;z-index:5}
+ #tablewrap{flex:1;min-height:160px;overflow-y:auto;border:1px solid var(--line);border-radius:6px}
+ @media (max-width:760px){
+  #view{right:0;bottom:45vh} #panel{top:auto;width:auto;left:0;height:45vh;border-left:0;border-top:1px solid var(--line)}
+ }
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+</head><body>
+<div id="view"></div>
+<div id="tip"></div>
+<aside id="panel">
+ <div>
+  <h1>Motor simulator</h1>
+  <div class="stat"><span><span id="dot" class="dot"></span><span id="conn">connecting…</span></span><span>seq <b id="seq">–</b></span></div>
+  <div class="stat"><span>last update</span><b id="upd">–</b></div>
+  <div class="stat"><span>motors</span><b id="cnt">–</b></div>
+ </div>
+ <div>
+  <h2>Selected motor</h2>
+  <div id="sel"><span style="color:var(--dim)">Click a sphere or a table row</span></div>
+ </div>
+ <div>
+  <h2>View</h2>
+  <div class="row">
+   <button id="vIso">3D</button><button id="vTop">Top</button><button id="vSide">Side</button>
+   <label><input id="smooth" type="checkbox" checked> smooth</label>
+   <label><input id="labels" type="checkbox"> labels</label>
+  </div>
+  <div class="row" id="layerToggles" style="margin-top:6px"></div>
+ </div>
+ <div>
+  <h2>Send to server</h2>
+  <div class="row">
+   <button id="allUp">All up</button><button id="allMid">All middle</button><button id="allDown">All down</button>
+   <button id="wave">Wave demo</button><button id="reset">Reset</button>
+  </div>
+ </div>
+ <div style="display:flex;flex-direction:column;flex:1;min-height:0">
+  <h2>All motors</h2>
+  <div id="tablewrap"><table><thead><tr><th>id</th><th>bus:id</th><th class="n">mm</th><th>range</th></tr></thead><tbody id="tbody"></tbody></table></div>
+ </div>
+</aside>
+
+<script type="module">
+import * as THREE from "three";
+import {OrbitControls} from "./vendor/OrbitControls.js";
+
+const LAYER_COLORS = [0x5ec8f2, 0xf2b45e, 0xb48cf2, 0x7fe08a, 0xf27a9b];
+const $ = id => document.getElementById(id);
+const css = c => "#" + c.toString(16).padStart(6, "0");
+
+const cfg = await (await fetch("/api/config")).json();
+const motors = cfg.motors;
+const R = (cfg.sphere_diameter_mm || 30) / 2;
+const maxLen = Math.max(...motors.map(m => m.max_length_mm));
+const maxRad = Math.max(...motors.map(m => m.radius_mm));
+const nLayers = Math.max(...motors.map(m => m.layer)) + 1;
+$("cnt").textContent = `${motors.length} (${cfg.layers.map(l => l.count).join(" + ")})`;
+
+// ---------- scene ----------
+const view = $("view");
+const renderer = new THREE.WebGLRenderer({antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+view.append(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0e1116);
+const camera = new THREE.PerspectiveCamera(45, 1, 1, 20000);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(600, 900, 400); scene.add(sun);
+
+const plateR = maxRad + 70;
+const plate = new THREE.Mesh(new THREE.CylinderGeometry(plateR, plateR, 10, 96),
+  new THREE.MeshStandardMaterial({color: 0x3a4250, transparent: true, opacity: 0.55, metalness: 0.2, roughness: 0.7}));
+plate.position.y = -5; scene.add(plate);   // top surface at y = 0, motors underneath
+
+const floorY = -70;
+const grid = new THREE.GridHelper(plateR * 2.4, 24, 0x2c3440, 0x1c222b); grid.position.y = floorY; scene.add(grid);
+
+// ring circles under the plate + angle labels
+for (const L of cfg.layers) {
+  const pts = [];
+  for (let i = 0; i <= 128; i++) { const a = i / 128 * Math.PI * 2; pts.push(new THREE.Vector3(L.radius_mm * Math.cos(a), 0.5, -L.radius_mm * Math.sin(a))); }
+  scene.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({color: LAYER_COLORS[L.layer % 5], transparent: true, opacity: .35})));
+}
+function textSprite(text, color = "#8b95a5", size = 34) {
+  const c = document.createElement("canvas"); const g = c.getContext("2d");
+  g.font = `600 ${size}px system-ui,sans-serif`; const w = Math.ceil(g.measureText(text).width) + 12;
+  c.width = w; c.height = size + 12; g.font = `600 ${size}px system-ui,sans-serif`; g.fillStyle = color; g.textBaseline = "middle"; g.fillText(text, 6, c.height / 2);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({map: t, depthTest: false, transparent: true}));
+  s.scale.set(c.width * 0.9, c.height * 0.9, 1); return s;
+}
+for (const a of [0, 90, 180, 270]) {
+  const s = textSprite(a + "°"); const r = plateR + 45, rad = a * Math.PI / 180;
+  s.position.set(r * Math.cos(rad), 8, -r * Math.sin(rad)); scene.add(s);
+}
+{ // 0° axis line
+  const g = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 1, 0), new THREE.Vector3(plateR + 15, 1, 0)]);
+  scene.add(new THREE.Line(g, new THREE.LineBasicMaterial({color: 0x8b95a5})));
+}
+
+// motors
+const housingGeo = new THREE.CylinderGeometry(14, 14, 30, 24);
+const housingMat = new THREE.MeshStandardMaterial({color: 0x9aa3b0, metalness: .6, roughness: .4});
+const cableGeo = new THREE.CylinderGeometry(1.2, 1.2, 1, 6); cableGeo.translate(0, 0.5, 0);   // rod grows upward
+const cableMat = new THREE.MeshBasicMaterial({color: 0xc8ced8});
+const sphereGeo = new THREE.SphereGeometry(R, 32, 16);
+const items = [];           // one per motor
+const pickables = [];
+const layerGroups = [];
+for (let l = 0; l < nLayers; l++) { const g = new THREE.Group(); layerGroups.push(g); scene.add(g); }
+
+for (const m of motors) {
+  const a = m.angle_deg * Math.PI / 180;
+  const x = m.radius_mm * Math.cos(a), z = -m.radius_mm * Math.sin(a);
+  const g = new THREE.Group(); g.position.set(x, 0, z);
+  const housing = new THREE.Mesh(housingGeo, housingMat); housing.position.y = -25; g.add(housing);   // under the plate
+  const cable = new THREE.Mesh(cableGeo, cableMat); g.add(cable);
+  const color = LAYER_COLORS[m.layer % 5];
+  const mat = new THREE.MeshStandardMaterial({color, roughness: .35, metalness: .1, emissive: 0x000000});
+  const sphere = new THREE.Mesh(sphereGeo, mat); g.add(sphere);
+  const label = textSprite(m.id, "#d8dee9", 26); label.visible = false; g.add(label);
+  layerGroups[m.layer].add(g);
+  const it = {m, g, cable, sphere, mat, label, color, target: m.current_position_mm, shown: m.current_position_mm};
+  sphere.userData.item = housing.userData.item = it;
+  pickables.push(sphere, housing);
+  items.push(it);
+}
+const byId = Object.fromEntries(items.map(it => [it.m.id, it]));
+
+function place(it) {
+  const p = it.shown;
+  it.cable.scale.y = Math.max(p, 0.01);
+  it.cable.visible = p > 0.5;
+  it.sphere.position.y = p + R;
+  it.label.position.y = p + 2 * R + 18;
+}
+items.forEach(place);
+
+// ---------- camera presets ----------
+const center = new THREE.Vector3(0, maxLen / 2, 0);
+function setView(kind) {
+  const d = plateR * 2.6;
+  controls.target.copy(center);
+  if (kind === "top") camera.position.set(0, d * 1.1, 0.01);
+  else if (kind === "side") camera.position.set(0, center.y, d);
+  else camera.position.set(d * .7, d * .45, d * .7);
+  controls.update();
+}
+setView("iso");
+$("vIso").onclick = () => setView("iso"); $("vTop").onclick = () => setView("top"); $("vSide").onclick = () => setView("side");
+
+// layer toggles
+for (const L of cfg.layers) {
+  const lab = document.createElement("label");
+  lab.innerHTML = `<input type="checkbox" checked> <span class="sw" style="background:${css(LAYER_COLORS[L.layer % 5])}"></span>L${L.layer} (${L.count}, ${L.bus})`;
+  lab.querySelector("input").onchange = e => { layerGroups[L.layer].visible = e.target.checked; };
+  $("layerToggles").append(lab);
+}
+$("labels").onchange = e => items.forEach(it => it.label.visible = e.target.checked);
+
+// ---------- table ----------
+const rows = {};
+for (const it of items) {
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td><span class="sw" style="background:${css(it.color)}"></span>${it.m.id}</td><td>${it.m.bus}:${it.m.can_id}</td><td class="n"></td><td><div class="bar"><i></i></div></td>`;
+  tr.onclick = () => select(it);
+  $("tbody").append(tr);
+  rows[it.m.id] = {tr, mm: tr.children[2], bar: tr.querySelector(".bar i")};
+}
+function frac(it, v) { const {min_length_mm: lo, max_length_mm: hi} = it.m; return hi > lo ? (v - lo) / (hi - lo) : 0; }
+function updateTable() {
+  for (const it of items) { const r = rows[it.m.id]; r.mm.textContent = it.target.toFixed(1); r.bar.style.width = (frac(it, it.target) * 100).toFixed(1) + "%"; }
+}
+updateTable();
+
+// ---------- selection ----------
+let selected = null, hovered = null;
+function highlight() {
+  for (const it of items) it.mat.emissive.setHex(it === selected ? 0x555555 : it === hovered ? 0x2a2a2a : 0);
+}
+function select(it) {
+  if (selected) rows[selected.m.id].tr.classList.remove("sel");
+  selected = it; highlight();
+  rows[it.m.id].tr.classList.add("sel");
+  rows[it.m.id].tr.scrollIntoView({block: "nearest"});
+  const m = it.m;
+  $("sel").innerHTML = `<div class="id">${m.id}</div>
+   <div class="kv"><span>bus / CAN id</span><b>${m.bus} / ${m.can_id}</b><span>layer / angle</span><b>${m.layer} / ${m.angle_deg}°</b>
+   <span>ring radius</span><b>${m.radius_mm} mm</b><span>range</span><b>${m.min_length_mm} – ${m.max_length_mm} mm</b>
+   <span>position</span><b id="selPos"></b></div>
+   <input id="selSlider" type="range" min="${m.min_length_mm}" max="${m.max_length_mm}" step="1">`;
+  const s = $("selSlider"); s.value = it.target; $("selPos").textContent = it.target.toFixed(1) + " mm";
+  let pending = null;
+  s.oninput = () => { pending = +s.value; if (!s._t) s._t = setTimeout(() => { s._t = null; send({positions: {[m.id]: pending}}); }, 40); };
+}
+function refreshSelected() {
+  if (!selected || !$("selPos")) return;
+  $("selPos").textContent = selected.target.toFixed(1) + " mm";
+  const s = $("selSlider"); if (document.activeElement !== s) s.value = selected.target;
+}
+
+const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+function pick(ev) {
+  const r = renderer.domElement.getBoundingClientRect();
+  mouse.set((ev.clientX - r.left) / r.width * 2 - 1, -(ev.clientY - r.top) / r.height * 2 + 1);
+  ray.setFromCamera(mouse, camera);
+  const hit = ray.intersectObjects(pickables.filter(o => layerGroups[o.userData.item.m.layer].visible))[0];
+  return hit ? hit.object.userData.item : null;
+}
+renderer.domElement.addEventListener("pointermove", ev => {
+  const it = pick(ev);
+  if (it !== hovered) { hovered = it; highlight(); }
+  const tip = $("tip");
+  if (it) {
+    tip.style.display = "block"; tip.style.left = ev.clientX + 14 + "px"; tip.style.top = ev.clientY + 10 + "px";
+    tip.textContent = `${it.m.id}  ${it.m.bus}:${it.m.can_id}\n${it.target.toFixed(1)} mm  [${it.m.min_length_mm}–${it.m.max_length_mm}]`;
+  } else tip.style.display = "none";
+});
+renderer.domElement.addEventListener("pointerleave", () => { $("tip").style.display = "none"; hovered = null; highlight(); });
+let downAt = null;
+renderer.domElement.addEventListener("pointerdown", ev => downAt = [ev.clientX, ev.clientY]);
+renderer.domElement.addEventListener("pointerup", ev => {
+  if (!downAt || Math.hypot(ev.clientX - downAt[0], ev.clientY - downAt[1]) > 4) return;
+  const it = pick(ev); if (it) select(it);
+});
+
+// ---------- server ----------
+async function send(body, path = "/api/state") {
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    const j = await r.json(); if (j.errors && j.errors.length) console.warn(j.errors);
+  } catch (e) { console.warn(e); }
+}
+const mid = it => (it.m.min_length_mm + it.m.max_length_mm) / 2;
+$("allUp").onclick = () => send({positions: Object.fromEntries(items.map(it => [it.m.id, it.m.max_length_mm]))});
+$("allDown").onclick = () => send({positions: Object.fromEntries(items.map(it => [it.m.id, it.m.min_length_mm]))});
+$("allMid").onclick = () => send({positions: Object.fromEntries(items.map(it => [it.m.id, mid(it)]))});
+$("reset").onclick = () => send({}, "/api/reset");
+let waveTimer = null;
+$("wave").onclick = () => {
+  if (waveTimer) { clearInterval(waveTimer); waveTimer = null; $("wave").classList.remove("active"); return; }
+  $("wave").classList.add("active");
+  const t0 = performance.now();
+  waveTimer = setInterval(() => {
+    const t = (performance.now() - t0) / 1000, pos = {};
+    for (const it of items) {
+      const amp = (it.m.max_length_mm - it.m.min_length_mm) / 2;
+      pos[it.m.id] = mid(it) + amp * 0.95 * Math.sin(t * 1.6 - it.m.radius_mm / 90 + it.m.angle_deg * Math.PI / 180);
+    }
+    send({positions: pos});
+  }, 50);
+};
+
+let lastT = 0, tableDirty = true;
+function connect() {
+  const es = new EventSource("/api/events");
+  es.onopen = () => { $("dot").classList.add("on"); $("conn").textContent = "connected"; };
+  es.onerror = () => { $("dot").classList.remove("on"); $("conn").textContent = "disconnected – retrying"; };
+  es.onmessage = ev => {
+    const s = JSON.parse(ev.data);
+    for (const [id, v] of Object.entries(s.positions)) { const it = byId[id]; if (it) it.target = v; }
+    if (!$("smooth").checked) items.forEach(it => { it.shown = it.target; place(it); });
+    $("seq").textContent = s.seq; lastT = s.t; tableDirty = true;
+  };
+}
+connect();
+setInterval(() => {
+  if (lastT) $("upd").textContent = new Date(lastT * 1000).toLocaleTimeString() + ` (${Math.max(0, Date.now() / 1000 - lastT).toFixed(1)} s ago)`;
+  if (tableDirty) { updateTable(); refreshSelected(); tableDirty = false; }
+}, 150);
+
+// ---------- loop ----------
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h, false); renderer.domElement.style.width = w + "px"; renderer.domElement.style.height = h + "px";
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+new ResizeObserver(resize).observe(view); resize();
+let prev = performance.now();
+renderer.setAnimationLoop(now => {
+  const dt = Math.min((now - prev) / 1000, 0.1); prev = now;
+  if ($("smooth").checked) {
+    const k = 1 - Math.exp(-dt * 12);
+    for (const it of items) if (Math.abs(it.target - it.shown) > 0.05) { it.shown += (it.target - it.shown) * k; place(it); }
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+</script>
+</body></html>

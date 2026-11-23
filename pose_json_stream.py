@@ -1,14 +1,16 @@
 #!/usr/bin/env python
 """Headless multi-USB-camera pose streaming + network server.
 
-Runs YOLO pose on the Axelera AIPU for each USB camera, adds 21-point hand
+Runs on the Axelera AIPU, in parallel on each frame (network "pose-dets-depth"): YOLO26s pose,
+YOLO26s COCO object detection and FastDepth monocular depth. Adds 21-point hand
 landmarks (fingers) per wrist and a smile score per face on the RK3588 NPU (CPU
 fallback), prints one JSON line per frame to stdout, and serves the camera frames + pose metadata over HTTP so a PC
 can render the inference. Nothing is shown on the device's screen.
 
 HTTP endpoints (default port 8080):
     /                     browser viewer: draws frames + skeletons client-side
-    /bin/<id>             binary per-frame [u32 meta_len][u32 jpeg_len][meta][jpeg] (used by viewer)
+    /bin/<id>             binary per-frame [u32 meta_len][u32 jpeg_len][u32 depth_len][meta][jpeg][depth png]
+                          (used by viewer; ?video=0 / ?depth=0 to skip the images)
     /stream/<id>          SSE: per-frame {"meta":..., "jpeg": base64} (synced pair)
     /video/<id>.mjpg      raw camera MJPEG (VLC / OpenCV / <img>)
     /meta                 SSE: pose (+hands, smile) JSON for all streams
@@ -18,6 +20,11 @@ HTTP endpoints (default port 8080):
 Usage (inside the Voyager SDK container, venv activated):
     python pose_json_stream.py
     python pose_json_stream.py --sources usb:0:640x480@30 --min-score 0.4 --port 8080 --quiet
+    python pose_json_stream.py --network yolo26spose-coco-onnx    # pose only (no objects / depth)
+
+Parallel networks: models/pose-dets-depth.yaml (default), models/pose-det-depth.yaml (see tools/metis/link_builds.sh).
+Per frame JSON: persons (+hands, face/smile, depth_m), objects (label, score, box, depth_m),
+depth (summary of the depth map: size, center_m, ...).
 """
 import argparse
 import base64
@@ -51,9 +58,10 @@ COCO_KEYPOINTS = [
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--network", default="yolo26spose-coco-onnx")
-    p.add_argument("--sources", nargs="+",
-                   default=["usb:2:640x480@30", "usb:0:640x480@30", "usb:4:640x480@30"])
+    p.add_argument("--network", default="pose-dets-depth",
+                   help="pose-dets-depth (pose + yolo26s objects + depth), pose-det-depth (yolo26n objects) "
+                        "or a single pose network")
+    p.add_argument("--sources", nargs="+", default=["usb:0:640x480@30"])
     p.add_argument("--aipu-cores", type=int, default=4)
     p.add_argument("--low-latency", action=argparse.BooleanOptionalAction, default=True,
                    help="SDK low-latency mode: GStreamer queues of 1 instead of 4 "
@@ -64,6 +72,12 @@ def parse_args():
                    help="let the SDK pipeline drop results Python can't take in time instead of "
                         "stalling (keeps latency low under load; default on)")
     p.add_argument("--min-score", type=float, default=0.0, help="drop persons below this score")
+    p.add_argument("--det-min-score", type=float, default=0.0,
+                   help="drop detected objects below this score (the network already uses 0.4)")
+    p.add_argument("--det-persons", action=argparse.BooleanOptionalAction, default=True,
+                   help="keep 'person' in objects (already covered by the pose model); --no-det-persons drops them")
+    p.add_argument("--depth-max", type=float, default=8.0,
+                   help="depth (m) mapped to 255 in the depth image sent to the viewer")
     p.add_argument("--pretty", action="store_true", help="indent JSON output")
     p.add_argument("--quiet", action="store_true", help="don't print JSON to the console")
     p.add_argument("--hands", action=argparse.BooleanOptionalAction, default=True,
@@ -103,7 +117,73 @@ def pose_meta(frame_result):
     return None
 
 
-def frame_to_dict(frame_result, sources, min_score):
+def detection_meta(frame_result):
+    """Object detection result (boxes + class_ids, no keypoints), or None."""
+    for _name, m in (frame_result.meta or {}).items():
+        if hasattr(m, "class_ids") and hasattr(m, "boxes") and not hasattr(m, "keypoints"):
+            return m
+    return None
+
+
+def depth_map(frame_result):
+    """FastDepth output as a 2D float32 array in metres (224x224), or None."""
+    for _name, m in (frame_result.meta or {}).items():
+        img = getattr(m, "img", None)
+        if isinstance(img, np.ndarray):
+            return np.array(np.squeeze(img), dtype=np.float32)  # copy: used later in the worker thread
+    return None
+
+
+def label_name(labels, cid):
+    try:
+        if isinstance(labels, (tuple, list)):
+            return str(labels[cid])
+        return labels(cid).name
+    except Exception:
+        return str(cid)
+
+
+def objects_list(m, min_score, keep_persons):
+    out = []
+    if m is None:
+        return out
+    for i in range(len(m.boxes)):
+        score = float(m.scores[i])
+        if score < min_score:
+            continue
+        cid = int(m.class_ids[i])
+        label = label_name(m.labels, cid) if m.labels is not None else str(cid)
+        if not keep_persons and label == "person":
+            continue
+        x1, y1, x2, y2 = (r(v) for v in m.boxes[i][:4])
+        out.append({"label": label, "class_id": cid, "score": r(score, 3),
+                    "box": {"x1": x1, "y1": y1, "x2": x2, "y2": y2}})
+    return out
+
+
+def box_depth(depth, box, w, h, shrink=0.3):
+    """Median depth (m) of the central part of a box given in camera pixels.
+    FastDepth sees the whole frame resized (not letterboxed) to its input size."""
+    dh, dw = depth.shape
+    cx, cy = (box["x1"] + box["x2"]) / 2, (box["y1"] + box["y2"]) / 2
+    hw, hh = (box["x2"] - box["x1"]) * shrink / 2, (box["y2"] - box["y1"]) * shrink / 2
+    x1 = int(np.clip((cx - hw) * dw / w, 0, dw - 1)); x2 = int(np.clip((cx + hw) * dw / w, 0, dw - 1)) + 1
+    y1 = int(np.clip((cy - hh) * dh / h, 0, dh - 1)); y2 = int(np.clip((cy + hh) * dh / h, 0, dh - 1)) + 1
+    return r(np.median(depth[y1:y2, x1:x2]), 2)
+
+
+def add_depth(d, depth):
+    """Depth summary + per person / object distance (m)."""
+    w, h = d["size"] or (640, 480)
+    dh, dw = depth.shape
+    d["depth"] = {"size": [dw, dh], "min_m": r(depth.min(), 2), "max_m": r(depth.max(), 2),
+                  "center_m": r(np.median(depth[dh * 2 // 5: dh * 3 // 5, dw * 2 // 5: dw * 3 // 5]), 2)}
+    for item in d["persons"] + d.get("objects", []):
+        if "box" in item:
+            item["depth_m"] = box_depth(depth, item["box"], w, h)
+
+
+def frame_to_dict(frame_result, sources, min_score, det_min_score=0.0, det_persons=True):
     sid = frame_result.stream_id
     out = {
         "ts": round(time.time(), 3),
@@ -112,6 +192,9 @@ def frame_to_dict(frame_result, sources, min_score):
         "size": [frame_result.image.width, frame_result.image.height] if frame_result.image else None,
         "persons": [],
     }
+    det = detection_meta(frame_result)
+    if det is not None:
+        out["objects"] = objects_list(det, det_min_score, det_persons)
     m = pose_meta(frame_result)
     if m is None:
         return out
@@ -173,7 +256,7 @@ class StreamSlot:
     (only while a client watches) encodes the JPEG. If it falls behind, older
     frames are skipped, so latency never builds up."""
 
-    def __init__(self, sid, quality, emit, hands=None, smile=None, npu=None, video_scale=0.5):
+    def __init__(self, sid, quality, emit, hands=None, smile=None, npu=None, video_scale=0.5, depth_max=8.0):
         self.sid = sid
         self.quality = quality
         self.emit = emit          # callable(meta_json) -> console + /meta
@@ -181,13 +264,14 @@ class StreamSlot:
         self.smile = smile        # SmileDetector or None
         self.npu = npu            # NpuHelper or None (shared by hands + smile)
         self.cond = threading.Condition()
-        self.raw = None           # (frame, person dicts, timing)
+        self.raw = None           # (frame, frame dict, timing, depth map or None)
         self.raw_seq = 0
-        self.out = None           # (jpeg_bytes, meta_json, timing)
+        self.out = None           # (jpeg_bytes, meta_json, timing, depth_png_bytes)
         self.out_seq = 0
         self.clients = 0          # all /bin, /stream, /video clients
         self.video_clients = 0    # clients that want JPEG frames
         self.video_scale = video_scale
+        self.depth_max = depth_max
         self.skipped = 0
         self.stat_n = 0
         self.stat_hands_s = 0.0
@@ -196,14 +280,14 @@ class StreamSlot:
         self.thread = threading.Thread(target=self._work, daemon=True, name=f"cam{sid}")
         self.thread.start()
 
-    def push(self, image, d, timing):
+    def push(self, image, d, timing, depth=None):
         need_image = self.video_clients > 0 or self.hands is not None or self.smile is not None
         frame = ((image.asarray().copy(), str(image.color_format), image.width, image.height)
                  if need_image else None)
         with self.cond:
             if self.raw is not None:
                 self.skipped += 1
-            self.raw = (frame, d, timing)
+            self.raw = (frame, d, timing, depth)
             self.raw_seq += 1
             self.cond.notify_all()
 
@@ -215,7 +299,7 @@ class StreamSlot:
                 if self.raw_seq == last or self.raw is None:
                     continue
                 last = self.raw_seq
-                frame, d, timing = self.raw
+                frame, d, timing, depth = self.raw
                 self.raw = None
             try:
                 t0 = time.time()
@@ -225,6 +309,8 @@ class StreamSlot:
                         self.hands.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), d["persons"])
                     if self.smile is not None:
                         self.smile.process(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), d["persons"])
+                if depth is not None:
+                    add_depth(d, depth)
                 t_hands = time.time()
                 meta_json = json.dumps(d)
                 self.emit(meta_json, d)
@@ -242,16 +328,22 @@ class StreamSlot:
                                              interpolation=cv2.INTER_AREA)
                         ok, enc = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
                         jpg = enc.tobytes() if ok else b""
+                    dpng = b""
+                    if depth is not None:
+                        # 8-bit grey, 0..depth_max m -> 0..255 (PNG: lossless, the viewer reads values back)
+                        g = np.clip(depth * (255.0 / self.depth_max), 0, 255).astype(np.uint8)
+                        ok, enc = cv2.imencode(".png", g, [cv2.IMWRITE_PNG_COMPRESSION, 1])
+                        dpng = enc.tobytes() if ok else b""
                     timing = dict(timing, enc_start=t0, hands=t_hands, enc=time.time())
                     with self.cond:
-                        self.out = (jpg, meta_json, timing)
+                        self.out = (jpg, meta_json, timing, dpng)
                         self.out_seq += 1
                         self.cond.notify_all()
             except Exception as e:  # never kill the worker
                 print(f"# stream {self.sid} worker error: {e!r}", file=sys.stderr, flush=True)
 
     def frames(self, video=True):
-        """Generator yielding (jpeg, meta_json, timing) for a client. jpeg is b"" when no client
+        """Generator yielding (jpeg, meta_json, timing, depth_png) for a client. jpeg is b"" when no client
         wants video; a video=False client never triggers JPEG encoding."""
         with self.cond:
             self.clients += 1
@@ -318,23 +410,30 @@ class MetaHub:
 # ----------------------------------------------------------------------------- HTTP
 
 VIEWER_HTML = r"""<!doctype html>
-<html><head><meta charset="utf-8"><title>Pose Viewer</title>
+<html><head><meta charset="utf-8"><title>Axelera Viewer</title>
 <style>
  body{margin:0;background:#111;color:#ddd;font:14px system-ui,sans-serif}
  header{padding:8px 16px;background:#1b1b1b;display:flex;gap:16px;align-items:center;flex-wrap:wrap}
  #grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:8px;padding:8px}
  .cell{background:#000;position:relative}
- .cell canvas{width:100%;display:block}
+ .cell canvas{width:100%;display:block;max-height:calc(100vh - 80px);object-fit:contain}
  .lbl{position:absolute;left:6px;top:4px;background:#000a;padding:2px 6px;border-radius:3px;font:12px ui-monospace,monospace;white-space:pre}
  #clock{display:none;font:bold 64px ui-monospace,monospace;color:#fff;background:#000;padding:8px 16px;text-align:center}
  label{user-select:none}
+ .depth canvas{cursor:crosshair}
+ .legend{position:absolute;right:6px;bottom:6px;width:180px;height:10px;border:1px solid #0008;
+         background:linear-gradient(to right,#7a0403,#f66b19,#e4cf33,#a3fd3d,#28bceb,#4040a2,#30123b)}
+ .legend span{position:absolute;top:-17px;font:11px ui-monospace,monospace;color:#ddd;text-shadow:0 0 3px #000}
 </style></head><body>
-<header><b>Axelera pose viewer</b>
+<header><b>Axelera viewer</b>
  <label>min score <input id="ms" type="range" min="0" max="1" step="0.05" value="0.3"> <span id="msv">0.3</span></label>
  <label>min kp conf <input id="kc" type="range" min="0" max="1" step="0.05" value="0.3"> <span id="kcv">0.3</span></label>
  <label><input id="bx" type="checkbox" checked> boxes</label>
  <label><input id="hd" type="checkbox" checked> hands</label>
  <label><input id="sm" type="checkbox" checked> smile</label>
+ <label><input id="ob" type="checkbox" checked> objects</label>
+ <label><input id="obp" type="checkbox"> objects: persons</label>
+ <label><input id="dp" type="checkbox" checked> depth</label>
  <label><input id="vd" type="checkbox" checked> video</label>
  <label><input id="ck" type="checkbox"> latency clock</label>
  <span id="off" style="opacity:.6"></span>
@@ -359,6 +458,47 @@ const COL=["#ff4d4d","#4dff88","#4da6ff","#ffd24d","#ff4dff","#4dffff"];
 const $=id=>document.getElementById(id);
 for(const [i,v] of [["ms","msv"],["kc","kcv"]]) $(i).oninput=()=>$(v).textContent=$(i).value;
 $("vd").onchange=()=>views.forEach(v=>v.ctrl&&v.ctrl.abort());  // reconnect with/without video
+$("dp").onchange=()=>{views.forEach(v=>{v.dcell.style.display=$("dp").checked?"":"none";v.ctrl&&v.ctrl.abort();});};
+
+// depth colour map (turbo, near = red, far = blue), indexed by the 8-bit depth value
+const LUT=new Uint8Array(256*3);
+for(let i=0;i<256;i++){const t=1-i/255;
+  const c=[34.61+t*(1172.33-t*(10793.56-t*(33300.12-t*(38394.49-t*14825.05)))),
+           23.31+t*(557.33+t*(1225.33-t*(3574.96-t*(1073.77+t*707.56)))),
+           27.2+t*(3211.1-t*(15327.97-t*(27814-t*(22569.18-t*6838.66))))];
+  for(let k=0;k<3;k++) LUT[i*3+k]=Math.max(0,Math.min(255,c[k]));}
+const ocolor=s=>{let h=0;for(const ch of s)h=(h*31+ch.charCodeAt(0))%360;return `hsl(${h},90%,60%)`;};
+const dist=x=>x===undefined||x===null?"":` ${x.toFixed(1)}m`;
+function drawObjects(ctx,m){
+  if(!$("ob").checked||!m.objects) return;
+  ctx.save();ctx.setLineDash([6,4]);ctx.lineWidth=2;ctx.font="bold 13px sans-serif";
+  for(const o of m.objects){
+    if(o.label==="person"&&!$("obp").checked) continue;
+    const b=o.box,c=ocolor(o.label);ctx.strokeStyle=c;ctx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
+    const t=`${o.label} ${(o.score*100).toFixed(0)}%${dist(o.depth_m)}`;const w=ctx.measureText(t).width;
+    const y=b.y2+17>ctx.canvas.height?b.y2-3:b.y2+15;
+    ctx.fillStyle="#000b";ctx.fillRect(b.x1,y-13,w+6,17);ctx.fillStyle=c;ctx.fillText(t,b.x1+3,y);
+  }
+  ctx.restore();
+}
+function drawDepth(v,dep,m){
+  const ctx=v.dctx, W=m.size?m.size[0]:640, H=m.size?m.size[1]:480;
+  if(ctx.canvas.width!==W||ctx.canvas.height!==H){ctx.canvas.width=W;ctx.canvas.height=H;}
+  const {w,h,g}=dep;
+  if(!v.doff||v.doff.width!==w||v.doff.height!==h){v.doff=new OffscreenCanvas(w,h);v.dimg=new ImageData(w,h);}
+  const px=v.dimg.data;
+  for(let i=0;i<w*h;i++){const j=g[i]*3;px[i*4]=LUT[j];px[i*4+1]=LUT[j+1];px[i*4+2]=LUT[j+2];px[i*4+3]=255;}
+  v.doff.getContext("2d").putImageData(v.dimg,0,0);
+  ctx.imageSmoothingEnabled=true;ctx.drawImage(v.doff,0,0,W,H);
+  ctx.font="bold 14px sans-serif";ctx.lineWidth=2;
+  const tag=(b,t,c)=>{ctx.strokeStyle=c;ctx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
+    const tw=ctx.measureText(t).width;ctx.fillStyle="#000b";ctx.fillRect(b.x1,b.y1,tw+8,19);ctx.fillStyle=c;ctx.fillText(t,b.x1+4,b.y1+15);};
+  const ms=+$("ms").value;
+  m.persons.forEach((p,i)=>{if(p.box&&(p.score===null||p.score>=ms)) tag(p.box,`person${dist(p.depth_m)}`,"#fff");});
+  if($("ob").checked&&m.objects) for(const o of m.objects){
+    if(o.label==="person"&&!$("obp").checked) continue; tag(o.box,`${o.label}${dist(o.depth_m)}`,"#ddd");}
+  v.dlast={dep,W,H};
+}
 $("ck").onchange=()=>$("clock").style.display=$("ck").checked?"block":"none";
 
 // device clock offset (device - pc), NTP style: keep the sample with the smallest round trip
@@ -384,7 +524,7 @@ function draw(ctx,bmp,m){
     if(p.score!==null && p.score<ms) return;
     const c=COL[i%COL.length]; ctx.strokeStyle=c; ctx.fillStyle=c;
     if($("bx").checked && p.box){const b=p.box;ctx.lineWidth=2;ctx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
-      ctx.font="14px sans-serif";ctx.fillText((p.score??0).toFixed(2),b.x1+3,b.y1+15);ctx.lineWidth=3;}
+      ctx.font="14px sans-serif";ctx.fillText((p.score??0).toFixed(2)+dist(p.depth_m),b.x1+3,b.y1+15);ctx.lineWidth=3;}
     const k=KP.map(n=>p.keypoints[n]); const ok=q=>q&&(q.conf===undefined||q.conf>=kc);
     for(const [a,b] of SK){if(ok(k[a])&&ok(k[b])){ctx.beginPath();ctx.moveTo(k[a].x,k[a].y);ctx.lineTo(k[b].x,k[b].y);ctx.stroke();}}
     for(const q of k) if(ok(q)){ctx.beginPath();ctx.arc(q.x,q.y,4,0,7);ctx.fill();}
@@ -396,29 +536,30 @@ function draw(ctx,bmp,m){
       const w=ctx.measureText(t).width;ctx.fillStyle="#000a";ctx.fillRect(f.x1,f.y1-19,w+8,18);
       ctx.fillStyle=col;ctx.fillText(t,f.x1+4,f.y1-5);}
   });
+  drawObjects(ctx,m);
 }
 
 const avg=(a,v,k=0.1)=>a===null?v:a+(v-a)*k;
 const views=[];
 
 async function openStream(v){
-  // binary framing: [u32 meta_len][u32 jpeg_len][meta json][jpeg]
+  // binary framing: [u32 meta_len][u32 jpeg_len][u32 depth_len][meta json][jpeg][depth png]
   for(;;){
     try{
       v.ctrl=new AbortController();
-      const r=await fetch(`/bin/${v.id}?video=${$("vd").checked?1:0}`,{cache:"no-store",signal:v.ctrl.signal});
+      const r=await fetch(`/bin/${v.id}?video=${$("vd").checked?1:0}&depth=${$("dp").checked?1:0}`,{cache:"no-store",signal:v.ctrl.signal});
       const rd=r.body.getReader();
       let buf=new Uint8Array(0);
       for(;;){
         const {value,done}=await rd.read(); if(done) break;
         const nb=new Uint8Array(buf.length+value.length); nb.set(buf); nb.set(value,buf.length); buf=nb;
         let last=null;
-        while(buf.length>=8){
-          const dv=new DataView(buf.buffer,buf.byteOffset,8);
-          const ml=dv.getUint32(0), jl=dv.getUint32(4);
-          if(buf.length<8+ml+jl) break;
-          last={meta:buf.subarray(8,8+ml), jpg:buf.subarray(8+ml,8+ml+jl), recv:devNow()};
-          buf=buf.slice(8+ml+jl);
+        while(buf.length>=12){
+          const dv=new DataView(buf.buffer,buf.byteOffset,12);
+          const ml=dv.getUint32(0), jl=dv.getUint32(4), dl=dv.getUint32(8), n=12+ml+jl+dl;
+          if(buf.length<n) break;
+          last={meta:buf.subarray(12,12+ml), jpg:buf.subarray(12+ml,12+ml+jl), dpng:buf.slice(12+ml+jl,n), recv:devNow()};
+          buf=buf.slice(n);
         }
         if(last) v.pending=last;      // only the newest frame matters
         decode(v);
@@ -432,25 +573,34 @@ function decode(v){
   if(v.decoding||!v.pending) return;
   const f=v.pending; v.pending=null; v.decoding=true;
   const bmpP=f.jpg.length?createImageBitmap(new Blob([f.jpg],{type:"image/jpeg"})):Promise.resolve(null);
-  bmpP.then(bmp=>{
+  const depP=f.dpng.length?createImageBitmap(new Blob([f.dpng],{type:"image/png"}),{colorSpaceConversion:"none",premultiplyAlpha:"none"}).then(b=>{
+    const oc=new OffscreenCanvas(b.width,b.height), c=oc.getContext("2d",{willReadFrequently:true});
+    c.drawImage(b,0,0); const rgba=c.getImageData(0,0,b.width,b.height).data, g=new Uint8Array(b.width*b.height);
+    for(let i=0;i<g.length;i++) g[i]=rgba[i*4];
+    const out={w:b.width,h:b.height,g}; b.close(); return out;}):Promise.resolve(null);
+  Promise.all([bmpP,depP]).then(([bmp,dep])=>{
     const d=JSON.parse(new TextDecoder().decode(f.meta));
     if(v.ready&&v.ready.bmp) v.ready.bmp.close();
-    v.ready={bmp,d,recv:f.recv,dec:devNow()};
+    v.ready={bmp,dep,d,recv:f.recv,dec:devNow()};
   }).catch(()=>{}).finally(()=>{v.decoding=false; decode(v);});
 }
 
 function frame(){
   for(const v of views){
     if(!v.ready) continue;
-    const {bmp,d,recv,dec}=v.ready; v.ready=null;
+    const {bmp,dep,d,recv,dec}=v.ready; v.ready=null;
     draw(v.ctx,bmp,d.meta); if(bmp) bmp.close();
+    if(dep&&$("dp").checked){v.dmax=d.depth_max||8;drawDepth(v,dep,d.meta);
+      const dm=d.meta.depth; v.dlbl.textContent=`#${v.id} depth (FastDepth)`+(dm?`  centre ${dm.center_m.toFixed(2)} m  range ${dm.min_m.toFixed(1)}-${dm.max_m.toFixed(1)} m`:"")+(v.hover||"");
+      v.legend.lastChild.textContent=`${v.dmax} m`;}
     const shown=devNow(), t=d.t, src=t.src*1000;
     v.L.dev=avg(v.L.dev,t.sent*1000-src); v.L.net=avg(v.L.net,recv-t.sent*1000);
     v.L.dec=avg(v.L.dec,dec-recv); v.L.paint=avg(v.L.paint,shown-dec); v.L.tot=avg(v.L.tot,shown-src);
     v.n++; const now=performance.now(); if(now-v.t0>1000){v.fps=v.n*1000/(now-v.t0);v.n=0;v.t0=now;}
     const L=v.L,f=x=>x.toFixed(0).padStart(3);
     const nh=d.meta.persons.reduce((a,p)=>a+(p.hands?Object.keys(p.hands).length:0),0);
-    v.lbl.textContent=`#${v.id} ${v.src}  ${v.fps.toFixed(1)} fps  ${d.meta.persons.length} det  ${nh} hands\n`+
+    const no=(d.meta.objects||[]).filter(o=>o.label!=="person"||$("obp").checked).length;
+    v.lbl.textContent=`#${v.id} ${v.src}  ${v.fps.toFixed(1)} fps  ${d.meta.persons.length} persons  ${nh} hands  ${no} objects\n`+
       `latency ${f(L.tot)} ms = device ${f(L.dev)} + net ${f(L.net)} + decode ${f(L.dec)} + paint ${f(L.paint)}`;
   }
   if($("ck").checked) $("clock").textContent=(Date.now()%100000).toString().padStart(5,"0");
@@ -463,8 +613,24 @@ fetch("/info").then(r=>r.json()).then(info=>{
     const cv=document.createElement("canvas");cv.width=640;cv.height=480;
     const lbl=document.createElement("div");lbl.className="lbl";lbl.textContent=`#${s.id} ${s.source}`;
     cell.append(cv,lbl);$("grid").append(cell);
+    const dcell=document.createElement("div");dcell.className="cell depth";
+    const dcv=document.createElement("canvas");dcv.width=640;dcv.height=480;
+    const dlbl=document.createElement("div");dlbl.className="lbl";dlbl.textContent=`#${s.id} depth`;
+    const legend=document.createElement("div");legend.className="legend";
+    legend.innerHTML=`<span style="left:0">near 0</span><span style="right:0">8 m</span>`;
+    dcell.append(dcv,dlbl,legend);$("grid").append(dcell);
+    if(!$("dp").checked) dcell.style.display="none";
     const v={id:s.id,src:s.source,ctx:cv.getContext("2d"),lbl,pending:null,ready:null,decoding:false,
+             dctx:dcv.getContext("2d"),dlbl,dcell,legend,dlast:null,dmax:8,hover:"",
              n:0,t0:performance.now(),fps:0,L:{dev:null,net:null,dec:null,paint:null,tot:null}};
+    dcv.addEventListener("mousemove",ev=>{
+      if(!v.dlast) return; const {dep,W,H}=v.dlast, rc=dcv.getBoundingClientRect();
+      const sc=Math.min(rc.width/W,rc.height/H), ox=(rc.width-W*sc)/2, oy=(rc.height-H*sc)/2;
+      const x=(ev.clientX-rc.left-ox)/sc, y=(ev.clientY-rc.top-oy)/sc;
+      if(x<0||y<0||x>=W||y>=H){v.hover="";return;}
+      const gx=Math.floor(x*dep.w/W), gy=Math.floor(y*dep.h/H);
+      v.hover=`\ncursor ${(dep.g[gy*dep.w+gx]*v.dmax/255).toFixed(2)} m`;});
+    dcv.addEventListener("mouseleave",()=>v.hover="");
     views.push(v); openStream(v);
   });
   requestAnimationFrame(frame);
@@ -507,6 +673,7 @@ def make_handler(slots, meta_hub, sources):
             path, _, query = self.path.partition("?")
             path = path.rstrip("/") or "/"
             want_video = "video=0" not in query
+            want_depth = "depth=0" not in query
             try:
                 if path == "/":
                     self._send(200, "text/html; charset=utf-8", VIEWER_HTML.encode())
@@ -520,7 +687,7 @@ def make_handler(slots, meta_hub, sources):
                     if slot is None:
                         return self._send(404, "text/plain", b"no such stream")
                     self._start_stream("text/event-stream")
-                    for jpg, meta, timing in slot.frames():
+                    for jpg, meta, timing, _dpng in slot.frames():
                         timing = dict(timing, sent=time.time())
                         payload = '{"meta":%s,"t":%s,"jpeg":"%s"}' % (
                             meta, json.dumps(timing), base64.b64encode(jpg).decode())
@@ -531,18 +698,21 @@ def make_handler(slots, meta_hub, sources):
                     if slot is None:
                         return self._send(404, "text/plain", b"no such stream")
                     self._start_stream("application/octet-stream")
-                    for jpg, meta, timing in slot.frames(video=want_video):
+                    for jpg, meta, timing, dpng in slot.frames(video=want_video):
                         if not want_video:
                             jpg = b""
-                        m = ('{"meta":%s,"t":%s}' % (meta, json.dumps(dict(timing, sent=time.time())))).encode()
-                        self.wfile.write(struct.pack(">II", len(m), len(jpg)) + m + jpg)
+                        if not want_depth:
+                            dpng = b""
+                        m = ('{"meta":%s,"t":%s,"depth_max":%s}' % (
+                            meta, json.dumps(dict(timing, sent=time.time())), slot.depth_max)).encode()
+                        self.wfile.write(struct.pack(">III", len(m), len(jpg), len(dpng)) + m + jpg + dpng)
                         self.wfile.flush()
                 elif path.startswith("/video/"):
                     slot = self._slot(path[len("/video/"):].replace(".mjpg", ""))
                     if slot is None:
                         return self._send(404, "text/plain", b"no such stream")
                     self._start_stream("multipart/x-mixed-replace; boundary=frame")
-                    for jpg, _meta, _t in slot.frames():
+                    for jpg, _meta, _t, _d in slot.frames():
                         self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                                          + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n")
                         self.wfile.flush()
@@ -607,7 +777,8 @@ def main():
             smile = SmileDetector(os.path.join(model_dir, "fer_clean.onnx"), npu=npu)
         return hands, smile, npu
 
-    slots = [StreamSlot(i, args.jpeg_quality, emit, *make_models(i), video_scale=args.video_scale)
+    slots = [StreamSlot(i, args.jpeg_quality, emit, *make_models(i), video_scale=args.video_scale,
+                        depth_max=args.depth_max)
              for i in range(len(args.sources))]
 
     server = None
@@ -672,12 +843,12 @@ def main():
         for frame_result in stream:
             t_loop = time.time()
             sid = frame_result.stream_id
-            d = frame_to_dict(frame_result, args.sources, args.min_score)
+            d = frame_to_dict(frame_result, args.sources, args.min_score, args.det_min_score, args.det_persons)
             if 0 <= sid < len(slots):
                 timing = {"src": frame_result.src_timestamp, "sink": frame_result.sink_timestamp,
                           "loop": t_loop}
                 try:
-                    slots[sid].push(frame_result.image, d, timing)
+                    slots[sid].push(frame_result.image, d, timing, depth_map(frame_result))
                 except Exception as e:  # never kill inference because of streaming
                     print(f"# stream {sid} frame error: {e}", file=sys.stderr, flush=True)
     except KeyboardInterrupt:

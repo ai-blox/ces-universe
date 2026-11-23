@@ -25,12 +25,18 @@ Acceleration: the motor ramps speed up/down at the position acceleration
 at ~38 cm/s and averages ~18 cm/s. --accel CM_S2 writes a new position
 acceleration + deceleration (saved in the motor's flash; max 60000 dps/s = 667 cm/s^2).
 
+Default: a move command returns at once (one CAN frame, no polling); the next target
+replaces the running move. Only the clamp to the limits protects the motor then (no
+guard/runaway watch, no timing). +/- are relative to the last target. reset always waits.
+--poll-verify: wait for each move, polling the motor until it is at the target and still;
+stops it if it leaves the limits, prints the timing, and +/- use the measured position.
+
 Bus / motor: --port can0 (SocketCAN, default) or --port /dev/ttyUSB0 (RS485, --baud),
---id N (default: motor_id from the limits file, else 1), --limits FILE (default
+--id N (default: the only motor in the limits file), --limits FILE (default
 motor_limits.json next to this script; it holds the limits of every motor, keyed by ID).
 
 Usage:  python3 limited_motor.py [--port can0] [--id 2] [--limits FILE]
-                                 [--cm-per-turn 4] [--speed 4] [--full-speed CM_S] [--accel CM_S2]
+                                 [--cm-per-turn 4] [--speed 4] [--full-speed CM_S] [--accel CM_S2] [--poll-verify]
 """
 import argparse
 import sys
@@ -78,15 +84,24 @@ class LimitedMotor:
     def inside(self) -> bool:
         return -GUARD_DEG <= self.rel() <= self.range + GUARD_DEG
 
-    def go_abs(self, target: float, speed_dps: int, guard: bool = True) -> float:
-        """Move to an absolute angle (deg), clamped to [lower, upper]. Returns final angle.
+    def go_abs(self, target: float, speed_dps: int, guard: bool = True, wait: bool = True) -> float:
+        """Move to an absolute angle (deg), clamped to [lower, upper].
 
-        guard=False skips the out-of-limits stop (used by reset). A forced move is
-        still stopped if the motor runs AWAY from the target (firmware runaway)."""
+        wait=True: watch the move until the motor is at the target and still, then return
+        the final angle. guard=False skips the out-of-limits stop (used by reset); a forced
+        move is still stopped if the motor runs AWAY from the target (firmware runaway).
+
+        wait=False: send the target and return it immediately (one CAN exchange, no
+        polling). The motor runs the move by itself and a new target replaces the old
+        one mid-move. Safety is then only the clamp to [lower, upper]: no guard/runaway
+        watch and no timing printout."""
         clamped = min(max(target, self.lower), self.upper)
         if clamped != target:
             print(f"  clamped to limit: {self.cm(target - self.lower):.3f} -> "
                   f"{self.cm(clamped - self.lower):.3f} cm")
+        if not wait:
+            self.m.move_absolute(clamped, speed_dps)
+            return clamped
         a_start = self.m.read_multi_turn_angle()
         start_dist = abs(clamped - a_start)
         t0 = time.time()
@@ -117,7 +132,7 @@ class LimitedMotor:
                         break
                 else:
                     still = 0
-                time.sleep(0.002)
+                # no sleep: the two CAN exchanges above already pace the loop (~2-3 ms)
         except KeyboardInterrupt:
             self.m.stop()
             print("\n  interrupted: stopped")
@@ -133,9 +148,9 @@ class LimitedMotor:
         self.last_time_s = arrived if arrived is not None else total
         return final
 
-    def go_cm(self, cm_above_min: float, speed_cm_s: float) -> float:
-        """Move to a position in cm above the lower limit. Returns final angle (deg)."""
-        return self.go_abs(self.lower + self.deg(cm_above_min), self.dps(speed_cm_s))
+    def go_cm(self, cm_above_min: float, speed_cm_s: float, wait: bool = True) -> float:
+        """Move to a position in cm above the lower limit. Returns final (or target) angle."""
+        return self.go_abs(self.lower + self.deg(cm_above_min), self.dps(speed_cm_s), wait=wait)
 
 
 def set_speed_kp(m: RMDMotor, kp: float):
@@ -161,6 +176,9 @@ def main():
     ap.add_argument("--speed", type=float, default=4.0, help="initial speed in cm/s")
     ap.add_argument("--full-speed", type=float, default=None,
                     help=f"reset speed in cm/s (default: {DEFAULT_FULL_DPS} dps)")
+    ap.add_argument("--poll-verify", action="store_true",
+                    help="wait for each move: poll until at target and still, stop on leaving "
+                         "the limits, print timing (default: send the target and return at once)")
     ap.add_argument("--accel", type=float, default=None,
                     help="write position acceleration/deceleration in cm/s^2 (flash)")
     a = ap.parse_args()
@@ -203,6 +221,7 @@ def main():
                   f"({abs(now):.1f} cm of travel), or re-run init_motor.py to set new limits.")
 
         speed = a.speed
+        target_cm = None            # last commanded target (default mode: base for +/-)
         usage = "<cm> [cm/s] | +<cm> | -<cm> | s <cm/s> | min | max | reset | q"
         print(f"\nPositions in cm above the lower limit (0 cm). Range 0 .. {rng:.3f} cm, "
               f"speed {speed:g} cm/s.")
@@ -223,6 +242,7 @@ def main():
                 print(f"  reset: {dist:.2f} cm to go at {full_cm_s:.1f} cm/s "
                       f"(~{dist / full_cm_s:.1f} s at full speed, Ctrl+C to stop)")
                 final = lm.go_abs(lower, lm.dps(full_cm_s), guard=False)
+                target_cm = None
                 print(f"  reset: at {lm.cm(final - lower):.3f} cm (lower limit), speed {speed:g} cm/s")
                 continue
             if not lm.inside():
@@ -242,7 +262,8 @@ def main():
                 elif parts[0] == "max":
                     target = rng
                 elif parts[0][0] in "+-":
-                    target = lm.rel_cm() + float(parts[0])
+                    base = target_cm if (not a.poll_verify and target_cm is not None) else lm.rel_cm()
+                    target = base + float(parts[0])
                 else:
                     target = float(parts[0])
                 if len(parts) > 1:
@@ -253,8 +274,9 @@ def main():
             except (ValueError, IndexError):
                 print("  ? use: " + usage)
                 continue
-            final = lm.go_cm(target, speed)
-            print(f"  at {lm.cm(final - lower):.3f} cm")
+            final = lm.go_cm(target, speed, wait=a.poll_verify)
+            target_cm = lm.cm(final - lower)
+            print(f"  {'at' if a.poll_verify else '-> target'} {target_cm:.3f} cm")
 
 
 if __name__ == "__main__":

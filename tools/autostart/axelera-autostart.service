@@ -1,0 +1,15 @@
+[Unit]
+Description=Axelera pose streamer (xhost + Voyager-SDK container + pose_json_stream.py)
+After=docker.service weston.service
+Wants=weston.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/etc/axelera/axelera-autostart.sh
+ExecStop=/usr/bin/docker exec Voyager-SDK pkill -INT -f pose_json_stream.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=graphical.target

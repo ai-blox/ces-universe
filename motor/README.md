@@ -115,7 +115,9 @@ python3 init_motor.py --id 2 --auto --max-current 0.5 --speed 30
 python3 init_motor.py --id 2
 
 # move in cm inside the limits
-python3 limited_motor.py --id 2 [--speed 4] [--accel CM_S2]
+python3 limited_motor.py --id 2 [--speed 4] [--accel CM_S2] [--poll-verify]
+# moves return at once by default (target sent, no polling). --poll-verify waits for each
+# move, stops the motor if it leaves the limits and prints the timing.
 
 # gains
 python3 tune_motor.py --id 2                 # show
