@@ -27,9 +27,12 @@ only stopped when it does not answer for --comm-timeout seconds.
   2. that point is written to ROM as the motor zero (0x64 + reset) = LOWER limit 0 deg
   3. slow speed upward until the torque current exceeds --max-current (or the shaft
      stalls) = it hit something; stop, back off --backoff deg, that is the UPPER limit
+--new-id: change the ID without the UI (addressed 0x20/0x05, other motors untouched, refused if
+the new ID is already on the bus; the limits entry follows; power-cycle the motor afterwards)
 
 Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
-        python3 init_motor.py --port can0 --auto [--max-current 0.5] [--speed 30]
+        python3 init_motor.py --id 2 --new-id 4
+        python3 init_motor.py --port can0 --id 2 --auto [--max-current 0.5] [--speed 150]
 """
 import argparse
 import curses
@@ -209,33 +212,20 @@ class App:
             return
         try:
             new = int(ans)
-            if not 1 <= new <= 32:
-                raise ValueError
         except ValueError:
             self.msg = f"invalid ID '{ans}'"
             return
-        if new == old:
-            self.msg = "same ID, nothing to do"
-            return
-        on_bus = self.m.scan_ids()
-        if new in on_bus:
-            self.msg = f"refused: ID {new} is already used by another motor on the bus {on_bus}"
+        err = check_new_id(self.m, new)
+        if err:
+            self.msg = err
             return
         if not self.confirm(f"Set ID of THIS motor {old} -> {new} (flash; other motors untouched)?"):
             self.msg = "cancelled"
             return
         try:
-            self.m.set_id(new)             # 0x20/0x05, addressed to this motor only
+            self.exit_msg = write_new_id(self.m, new)
         except (TimeoutError, IOError) as e:
             self.msg = f"ID write failed ({e}); nothing changed, try again"
-            return
-        how = "power-cycle the motor to activate it"
-        entry = load_all_limits().get(old)
-        if entry:                          # the limits belong to the physical motor
-            save_motor_limits(new, entry)
-            save_motor_limits(old, None)
-        self.exit_msg = (f"motor ID {old} -> {new} written ({how}); limits entry moved to ID {new}. "
-                         f"Next time: init_motor.py --id {new}")
 
     def run(self):
         curses.curs_set(0)
@@ -354,6 +344,33 @@ def auto_setup(m: RMDMotor, a):
           f"-> motor flash + {os.path.basename(LIMITS_FILE)}. Motor holding at the upper limit.")
 
 
+def check_new_id(m: RMDMotor, new: int):
+    """Reason why `new` can't be used as the ID of motor m, or None if it is OK."""
+    if not 1 <= new <= 32:
+        return f"invalid ID {new} (1-32)"
+    if new == m.id:
+        return "same ID, nothing to do"
+    on_bus = m.scan_ids()
+    if new in on_bus:
+        return f"refused: ID {new} is already used by another motor on the bus {on_bus}"
+    return None
+
+
+def write_new_id(m: RMDMotor, new: int) -> str:
+    """Write the new ID to THIS motor (0x20/0x05, addressed; never the 0x79 broadcast) and move
+    its limits entry to the new ID. Raises TimeoutError/IOError if the write fails."""
+    old = m.id
+    m.set_id(new)
+    entry = load_all_limits().get(old)
+    moved = ""
+    if entry:                          # the limits belong to the physical motor
+        save_motor_limits(new, entry)
+        save_motor_limits(old, None)
+        moved = f"; limits entry moved to ID {new}"
+    return (f"motor ID {old} -> {new} written (power-cycle the motor to activate it){moved}. "
+            f"Next time: --id {new}")
+
+
 def main():
     global LIMITS_FILE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -361,12 +378,15 @@ def main():
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--id", type=int,
                     help="motor ID (default: scan the bus; required if several motors answer)")
+    ap.add_argument("--new-id", type=int,
+                    help="change the ID of motor --id to this value and exit (no UI; needs --id)")
     ap.add_argument("--limits", default=LIMITS_FILE,
                     help="limits JSON (default motor_limits.json; holds all motors, keyed by ID)")
     ap.add_argument("--auto", action="store_true", help="automatic zero + find-the-top setup")
     ap.add_argument("--max-current", type=float, default=0.5,
                     help="--auto: torque current (A) that means 'hit an object' (default 0.5)")
-    ap.add_argument("--speed", type=float, default=30, help="--auto: upward speed in dps (default 30)")
+    ap.add_argument("--speed", type=float, default=150,
+                    help="--auto: upward speed in dps (default 150)")
     ap.add_argument("--max-travel", type=float, default=5000,
                     help="--auto: stop if nothing is hit within this many deg (default 5000)")
     ap.add_argument("--backoff", type=float, default=2.0,
@@ -379,6 +399,8 @@ def main():
                     help="--auto: s at start where current/stall are ignored (default 0.3)")
     a = ap.parse_args()
     LIMITS_FILE = a.limits
+    if a.new_id is not None and a.id is None:
+        ap.error("--new-id needs --id (the motor's current ID)")
 
     m = RMDMotor(a.port, a.id or 1, a.baud)
     try:
@@ -390,6 +412,15 @@ def main():
             m.id = found[0]
         elif a.id not in m.scan_ids([a.id]):
             raise SystemExit(f"motor ID {a.id} does not answer on {a.port}")
+        if a.new_id is not None:
+            err = check_new_id(m, a.new_id)
+            if err:
+                raise SystemExit(err)
+            try:
+                print(write_new_id(m, a.new_id))
+            except (TimeoutError, IOError) as e:
+                raise SystemExit(f"ID write failed ({e}); nothing changed, try again")
+            return
         if m.can and not a.no_can_filter:
             m.set_can_filter(True)
             print(f"motor {m.id}: CAN ID filter on (ignores 0x300 broadcasts; active after power cycle)")
