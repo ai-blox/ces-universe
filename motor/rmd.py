@@ -102,6 +102,7 @@ class RMDMotor:
     RETRIES = 3     # extra tries after a lost reply (CAN frames do get lost: ~1-3% seen
                     # with 3 motors on the bus, more while moving)
     lost_replies = 0
+    stale_replies = 0   # late replies to an earlier command, discarded
 
     def transact(self, payload: bytes, dest: int = None) -> bytes:
         payload = bytes(payload).ljust(8, b"\x00")
@@ -140,12 +141,19 @@ class RMDMotor:
         bcast = dest == self.BROADCAST_ID
         self.can.drain()
         self.can.send(0x300 if bcast else 0x140 + dest, payload)
-        cid, data = self.can.recv(0x300 if bcast else 0x240 + dest)
-        if cid is None or len(data) != 8:
-            raise TimeoutError(f"no reply to cmd 0x{payload[0]:02X} on CAN")
-        if data[0] != payload[0]:
-            raise IOError(f"reply cmd 0x{data[0]:02X} != sent 0x{payload[0]:02X}")
-        return data
+        # A reply to an earlier command can arrive late (after its timeout and
+        # after drain()); skip such stale frames and keep waiting for ours.
+        end = time.time() + self.can.timeout
+        while True:
+            cid, data = self.can.recv(0x300 if bcast else 0x240 + dest)
+            if cid is None:
+                break
+            if len(data) == 8 and data[0] == payload[0]:
+                return data
+            RMDMotor.stale_replies += 1
+            if time.time() >= end:
+                break
+        raise TimeoutError(f"no reply to cmd 0x{payload[0]:02X} on CAN")
 
     @staticmethod
     def _state(d: bytes) -> State:

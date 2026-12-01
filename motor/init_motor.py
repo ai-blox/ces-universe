@@ -27,11 +27,13 @@ only stopped when it does not answer for --comm-timeout seconds.
   2. that point is written to ROM as the motor zero (0x64 + reset) = LOWER limit 0 deg
   3. slow speed upward until the torque current exceeds --max-current (or the shaft
      stalls) = it hit something; stop, back off --backoff deg, that is the UPPER limit
---new-id: change the ID without the UI (addressed 0x20/0x05, other motors untouched, refused if
-the new ID is already on the bus; the limits entry follows; power-cycle the motor afterwards)
+--set-id (alias --new-id): change the ID without the UI (addressed 0x20/0x05, other motors
+untouched, refused if the new ID is already on the bus). Also enables the CAN ID filter
+(broadcast ignore). The new ID is not read back: both changes only take effect after a power
+cycle. The limits entry follows the motor to the new ID.
 
 Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
-        python3 init_motor.py --id 2 --new-id 4
+        python3 init_motor.py --id 2 --set-id 4
         python3 init_motor.py --port can0 --id 2 --auto [--max-current 0.5] [--speed 150]
 """
 import argparse
@@ -357,9 +359,15 @@ def check_new_id(m: RMDMotor, new: int):
 
 
 def write_new_id(m: RMDMotor, new: int) -> str:
-    """Write the new ID to THIS motor (0x20/0x05, addressed; never the 0x79 broadcast) and move
-    its limits entry to the new ID. Raises TimeoutError/IOError if the write fails."""
+    """Enable the CAN ID filter (CAN only) and write the new ID to THIS motor (0x20/0x05,
+    addressed; never the 0x79 broadcast), then move its limits entry to the new ID.
+    The new ID is not verified (it only becomes active after a power cycle).
+    Raises TimeoutError/IOError if a write fails."""
     old = m.id
+    flt = ""
+    if m.can:
+        m.set_can_filter(True)         # before the ID write: the motor still answers on `old`
+        flt = "CAN ID filter on (ignores 0x300 broadcasts); "
     m.set_id(new)
     entry = load_all_limits().get(old)
     moved = ""
@@ -367,8 +375,8 @@ def write_new_id(m: RMDMotor, new: int) -> str:
         save_motor_limits(new, entry)
         save_motor_limits(old, None)
         moved = f"; limits entry moved to ID {new}"
-    return (f"motor ID {old} -> {new} written (power-cycle the motor to activate it){moved}. "
-            f"Next time: --id {new}")
+    return (f"motor {old}: {flt}ID {old} -> {new} written{moved}. Next time: --id {new}\n"
+            f"please restart the motor to test changes")
 
 
 def main():
@@ -378,8 +386,9 @@ def main():
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--id", type=int,
                     help="motor ID (default: scan the bus; required if several motors answer)")
-    ap.add_argument("--new-id", type=int,
-                    help="change the ID of motor --id to this value and exit (no UI; needs --id)")
+    ap.add_argument("--set-id", "--new-id", dest="new_id", type=int,
+                    help="change the ID of motor --id to this value, enable the CAN ID filter, "
+                         "and exit (no UI; needs --id; power-cycle afterwards)")
     ap.add_argument("--limits", default=LIMITS_FILE,
                     help="limits JSON (default motor_limits.json; holds all motors, keyed by ID)")
     ap.add_argument("--auto", action="store_true", help="automatic zero + find-the-top setup")
@@ -400,7 +409,7 @@ def main():
     a = ap.parse_args()
     LIMITS_FILE = a.limits
     if a.new_id is not None and a.id is None:
-        ap.error("--new-id needs --id (the motor's current ID)")
+        ap.error("--set-id needs --id (the motor's current ID)")
 
     m = RMDMotor(a.port, a.id or 1, a.baud)
     try:
