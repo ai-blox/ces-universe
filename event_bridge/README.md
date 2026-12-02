@@ -2,7 +2,7 @@
 
 Axelera detections -> events -> motor motion. Reads the `/meta` stream of `../pose_json_stream.py`
 (persons, hands, smile, objects, depth), detects events, and moves the 48 motors.
-**For now it only drives the motor simulator** (`../motor-simulator`), not the real motors.
+Drives the motor simulator (`../motor-simulator`) or, on the target, the real motors (`--sink motors`).
 
 Standard library only.
 
@@ -10,6 +10,35 @@ Standard library only.
 cd ../motor-simulator && python3 server.py            # simulator + 3D viewer: http://127.0.0.1:8000/
 cd ../event_bridge   && python3 bridge.py             # device 192.168.7.137:8080 -> simulator
 ```
+
+### On the target (real motors)
+
+Deployed in `root@192.168.7.137:/home/root/axelera/event_bridge` (host, not the container; next to
+`../motor` and `../hand_open.py`). For now only motors **2** and **26** are on `can0`: `layout_target.json`
+puts them at L2@90 (motor 2) and L1@90 (motor 26).
+
+```bash
+cd /home/root/axelera/event_bridge
+python3 bridge.py --sink print --layout layout_target.json      # dry run, nothing moves
+python3 bridge.py --sink motors --ui-host 0.0.0.0               # real motors, debug page http://192.168.7.137:8090/
+python3 bridge.py --sink both --ui-host 0.0.0.0                 # simulator (all 48) + real motors
+```
+
+`--sink both` needs the simulator running (`cd ../motor-simulator && python3 server.py --bind 0.0.0.0`,
+3D view http://192.168.7.137:8000/). The bridge computes all 48 spheres; each real motor follows the
+sphere with the same id in `layout_target.json` (motor 2 = L2@90 outer ring, motor 26 = L1@90 middle ring).
+
+`--sink motors` uses the `"motors"` block of `config.json` (layout, `max_speed_mm_s` motor speed cap,
+default 100 mm/s = ~900 dps, so the 1000 mm/s full wave gets flattened). 0..300 mm maps linearly onto
+each motor's `lower_deg..upper_deg` in `../motor/motor_limits.json`. A motor that has no limits there, does not
+answer, or is outside its limits at start is skipped (logged). One that later goes past a limit is
+stopped and dropped. The bridge starts from the motors' real positions. Smooth tracking (the motors accelerate at 60000 dps/s, so plain
+"go to the target now" commands at 20 Hz made them stop and start every tick = shaking): each command aims
+`lead_s` (0.15 s) ahead at the speed the target actually moves, the target is low-passed (`smooth_s` 0.15 s)
+and changes under `deadband_mm` (1 mm) are not sent while it is still. More smoothing = more lag. On Ctrl+C / SIGTERM every
+motor gets `stop`. New motor: `cd ../motor && python3 init_motor.py --id N --auto` first.
+
+Deploy from the PC: `tar czf /tmp/eb.tgz --exclude=__pycache__ event_bridge && scp /tmp/eb.tgz root@192.168.7.137:/tmp/ && ssh root@192.168.7.137 'tar xzf /tmp/eb.tgz -C /home/root/axelera'`
 
 | Option | |
 |---|---|
@@ -94,5 +123,4 @@ The person's direction: `camera_angle_range` maps the left..right of the image t
 
 - New effect: a function `(m, t, ctx, params) -> 0..1` in `effects.py`, added to `EFFECTS`.
 - New event: compute a raw boolean in `Detector.update()` and add its name to `self.conds`.
-- Real motors: implement `MotorSink.send(positions)` in `sinks.py` (positions are mm per motor id,
-  motor ids / CAN ids from `motors.json`), e.g. on top of `../motor/limited_motor.py`.
+- Real motors: `MotorSink` in `sinks.py` (layout `bus` + `can_id` -> `../motor/rmd.py`, one 0xA4 per moved motor per tick).

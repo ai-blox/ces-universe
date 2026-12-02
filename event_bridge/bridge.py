@@ -13,6 +13,8 @@ switched off live): http://127.0.0.1:8090/
     python3 bridge.py --record /tmp/session.jsonl       # also save the raw /meta frames
     python3 bridge.py --replay /tmp/session.jsonl       # replay a recording instead of the device
     python3 bridge.py --sink print                      # dry run on the console
+    python3 bridge.py --sink motors                     # real motors over CAN (on the target, config "motors")
+    python3 bridge.py --sink both                       # simulator + real motors (they follow their spheres)
     python3 bridge.py --ui-host 0.0.0.0 --ui-port 8090  # debug page reachable from other machines
 
 Standard library only.
@@ -21,6 +23,7 @@ import argparse
 import collections
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -62,6 +65,8 @@ class Bridge:
         for m in motors:
             m["r_norm"] = m["radius_mm"] / rmax
         self.pos = {m["id"]: float(m.get("current_position_mm", m["min_length_mm"])) for m in motors}
+        if hasattr(sink, "initial_positions"):          # real motors: start from where they are
+            self.pos.update(sink.initial_positions())
         self.det = Detector(cfg)
         self.lock = threading.Lock()
         self.cond_since = {}       # condition -> time it became active
@@ -244,7 +249,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"))
     ap.add_argument("--axelera", help="pose_json_stream URL (overrides config)")
-    ap.add_argument("--sink", choices=["simulator", "print"], help="override the config sink")
+    ap.add_argument("--sink", choices=["simulator", "print", "motors", "both"],
+                    help="override the config sink (motors: real motors, settings from config 'motors'; "
+                         "both: simulator + real motors)")
     ap.add_argument("--simulator", help="simulator URL (overrides config)")
     ap.add_argument("--layout", help="motors.json to use instead of the simulator's /api/config")
     ap.add_argument("--record", help="append the raw /meta frames to this JSONL file")
@@ -258,12 +265,25 @@ def main():
         cfg = json.load(f)
     if args.axelera:
         cfg["axelera_url"] = args.axelera
-    if args.sink:
+    if args.sink == "motors":
+        cfg["sink"] = dict(cfg.get("motors", {}), type="motors")
+    elif args.sink == "both":
+        cfg["sink"] = {"type": "both", "url": cfg["sink"].get("url", "http://127.0.0.1:8000"),
+                       "motors": cfg.get("motors", {})}
+    elif args.sink:
         cfg["sink"]["type"] = args.sink
     if args.simulator:
         cfg["sink"]["url"] = args.simulator
-    motors = load_layout(args.layout or cfg.get("layout"), cfg["sink"].get("url", "http://127.0.0.1:8000"))
-    bridge = Bridge(cfg, motors, make_sink(cfg))
+    layout = args.layout or cfg["sink"].get("layout") or cfg.get("layout")
+    if layout and not os.path.isabs(layout):
+        layout = os.path.join(HERE, layout)
+    motors = load_layout(layout, cfg["sink"].get("url", "http://127.0.0.1:8000"))
+    sink = make_sink(cfg, motors)
+    bridge = Bridge(cfg, motors, sink)
+
+    def on_term(*_):
+        raise KeyboardInterrupt          # kill / systemctl stop: same clean exit (motors stopped)
+    signal.signal(signal.SIGTERM, on_term)
 
     frames = replay_frames(args.replay, args.loop) if args.replay else device_frames(cfg["axelera_url"])
     log(f"{len(motors)} motors, input {'replay ' + args.replay if args.replay else cfg['axelera_url'] + '/meta'}, "
@@ -277,6 +297,9 @@ def main():
         bridge.run(cfg.get("rate_hz", 20))
     except KeyboardInterrupt:
         pass
+    finally:
+        if hasattr(sink, "close"):
+            sink.close()
 
 
 if __name__ == "__main__":

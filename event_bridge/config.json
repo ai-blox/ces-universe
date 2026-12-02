@@ -2,6 +2,8 @@
   "axelera_url": "http://192.168.7.137:8080",
   "sink": {"type": "simulator", "url": "http://127.0.0.1:8000"},
   "layout": null,
+  "motors": {"layout": "layout_target.json", "max_speed_mm_s": 100, "check_s": 1.0, "timeout_s": 0.02,
+             "lead_s": 0.15, "min_dps": 5, "smooth_s": 0.15, "deadband_mm": 1.0},
   "rate_hz": 20,
   "max_speed_mm_s": 250,
   "stale_s": 1.5,

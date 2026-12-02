@@ -1,0 +1,10 @@
+{
+  "units": "mm, degrees",
+  "note": "real motors connected for now (bridge --sink motors / both). Heights 0..300 mm map onto each motor's limits in ../motor/motor_limits.json. 'id' = the simulated sphere the motor follows; 'bus'/'can_id' = the real motor.",
+  "motors": [
+    {"id": "L2@90", "bus": "can0", "can_id": 2,  "layer": 2, "angle_deg": 90.0, "radius_mm": 450,
+     "min_length_mm": 0.0, "max_length_mm": 300.0, "current_position_mm": 0.0},
+    {"id": "L1@90", "bus": "can0", "can_id": 26, "layer": 1, "angle_deg": 90.0, "radius_mm": 300,
+     "min_length_mm": 0.0, "max_length_mm": 300.0, "current_position_mm": 0.0}
+  ]
+}
