@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from hand_open import events as device_frames  # noqa: E402
 from detectors import Detector                 # noqa: E402
 from effects import AUTO, EFFECTS              # noqa: E402
-from sinks import load_layout, make_sink       # noqa: E402
+from sinks import apply_layer_lengths, load_layout, make_sink       # noqa: E402
 
 LOG = collections.deque(maxlen=200)            # (unix time, text) for the debug page
 
@@ -277,7 +277,8 @@ def main():
     layout = args.layout or cfg["sink"].get("layout") or cfg.get("layout")
     if layout and not os.path.isabs(layout):
         layout = os.path.join(HERE, layout)
-    motors = load_layout(layout, cfg["sink"].get("url", "http://127.0.0.1:8000"))
+    motors = apply_layer_lengths(load_layout(layout, cfg["sink"].get("url", "http://127.0.0.1:8000")),
+                                 cfg.get("layer_length_mm"))
     sink = make_sink(cfg, motors)
     bridge = Bridge(cfg, motors, sink)
 

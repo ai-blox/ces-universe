@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Motor Mapper</title>
+<style>
+ :root{--bg:#0e1116;--panel:#161b22;--line:#2a313c;--fg:#d8dee9;--dim:#8b95a5;--acc:#5ec8f2;--ok:#5fd38d;--warn:#f2b45e;--bad:#f2695e;
+       --l0:#5ec8f2;--l1:#b48ef2;--l2:#5fd38d}
+ *{box-sizing:border-box}
+ body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.4 system-ui,sans-serif}
+ header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;padding:8px 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+ header b{font-size:15px} .dim{color:var(--dim)}
+ main{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:12px;padding:12px}
+ @media (max-width:1000px){main{grid-template-columns:1fr}}
+ section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin-bottom:12px}
+ h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:0 0 8px;display:flex;justify-content:space-between;align-items:center;gap:8px}
+ h2 span{text-transform:none;letter-spacing:0;font-size:12px}
+ svg{width:100%;aspect-ratio:1;display:block;user-select:none;touch-action:none}
+ .slot{cursor:pointer} .slot.has{cursor:grab}
+ .slot:hover circle+circle,.slot.over circle+circle{stroke:#fff;stroke-width:6}
+ .slot.over circle+circle{stroke:var(--warn)}
+ .slot text{font:bold 13px ui-monospace,monospace;text-anchor:middle;dominant-baseline:central;pointer-events:none}
+ button{background:#222a35;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:3px 9px;font:inherit;cursor:pointer}
+ button:hover:not(:disabled){border-color:var(--acc)} button:disabled{opacity:.4;cursor:default}
+ button.pri{background:#1d4d33;border-color:#2f7a52} button.dirty{background:#6b4a12;border-color:var(--warn)}
+ input,select{background:#0e1116;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:3px 6px;font:inherit}
+ input[type=number]{width:70px}
+ #idin{font:bold 16px ui-monospace,monospace;width:80px}
+ #msg{font:12px ui-monospace,monospace;white-space:pre-wrap;min-height:1.4em}
+ #msg.err{color:var(--bad)} #msg.ok{color:var(--ok)}
+ .help{color:var(--dim);font-size:12px;margin:0;padding-left:18px} .help li{margin:2px 0}
+ kbd{border:1px solid var(--line);border-radius:3px;padding:0 4px;font:11px ui-monospace,monospace}
+ .legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--dim);font-size:12px;margin-top:6px}
+ .sw{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:middle}
+ .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+ #place{font:bold 16px ui-monospace,monospace}
+ #chipbox{border:2px dashed transparent;border-radius:8px;padding:4px;min-height:44px}
+ #chipbox.over{border-color:var(--warn)}
+ .chips{display:flex;flex-wrap:wrap;gap:8px}
+ .chip{border:2px solid var(--line);border-radius:8px;padding:5px 10px;cursor:grab;font:12px ui-monospace,monospace;
+       background:#11161d;user-select:none;touch-action:none}
+ .chip:hover{border-color:var(--acc)} .chip b{font-size:16px;margin-right:4px}
+ .chip.free{border-color:var(--warn);background:#2a2110} .chip.cur{background:#1d3a4d;border-color:var(--acc)}
+ .ans{color:var(--ok)} .noans{color:var(--bad)}
+ #ghost{position:fixed;z-index:10;pointer-events:none;transform:translate(-50%,-50%);display:none;
+        background:var(--warn);color:#000;font:bold 18px ui-monospace,monospace;border-radius:50%;
+        width:46px;height:46px;align-items:center;justify-content:center;box-shadow:0 2px 10px #000a}
+</style></head><body>
+<header>
+ <b>Motor mapper</b>
+ <span class="dim">file <span id="path">–</span></span>
+ <span class="dim" id="summary">–</span>
+ <span style="flex:1"></span>
+ <button id="scan" title="optional: check which ids answer on the bus (read-only)">Scan bus</button>
+ <label class="dim">wiggle <input type="number" id="jog" min="1" max="30" step="1"> mm</label>
+ <button id="prefill" title="every place gets the default id again (simulator numbering)">Prefill defaults</button>
+ <button id="reload">Reload file</button>
+ <button id="save" class="pri">Save</button>
+</header>
+<main>
+ <div>
+  <section>
+   <h2>Available motors <span class="dim">ids in motor_limits.json · drag one onto its place</span></h2>
+   <div id="chipbox"><div class="chips" id="chips"></div></div>
+  </section>
+  <section>
+   <h2>Places (top view) <span><button id="rot">Rotate view 90°</button></span></h2>
+   <svg id="top" viewBox="-560 -560 1120 1120"></svg>
+   <div class="legend">
+    <span><i class="sw" style="background:var(--l0)"></i>inner L0 (<span id="len0">–</span>)</span>
+    <span><i class="sw" style="background:var(--l1)"></i>middle L1 (<span id="len1">–</span>)</span>
+    <span><i class="sw" style="background:var(--l2)"></i>outer L2 (<span id="len2">–</span>)</span>
+    <span><i class="sw" style="background:#3a4250"></i>id without limits / bus not driven</span>
+    <span>number = CAN id · dashed = other bus than <span id="bus0">can0</span> · white = selected</span>
+   </div>
+  </section>
+ </div>
+ <div>
+  <section>
+   <h2>Selected place</h2>
+   <div class="row">
+    <span id="place">—</span>
+    <select id="busin"></select>
+    <input type="number" id="idin" min="1" max="32" placeholder="id">
+    <button id="apply" class="pri">Assign</button>
+    <button id="clear">No motor</button>
+    <button id="wig">Wiggle</button>
+   </div>
+   <div class="dim" id="placeinfo" style="margin-top:6px">Click a place on the top view.</div>
+  </section>
+  <section>
+   <h2>Status</h2>
+   <div id="msg"></div>
+  </section>
+  <section>
+   <h2>How to</h2>
+   <ol class="help">
+    <li><b>Drag</b> an id from "Available motors" onto its place. If the place had another id, the two swap
+        (an id that was not placed leaves the place free).</li>
+    <li>Drag a place onto another place to move / swap their ids. Drag a place back onto
+        "Available motors" to empty it.</li>
+    <li>Or click a place, type an id, <kbd>Enter</kbd> (next place on the ring is selected).</li>
+    <li><b>Wiggle</b> (<kbd>W</kbd>) moves the selected place's motor 10 mm up and back to check it.</li>
+    <li><b>Save</b> writes layout_target.json (old one kept as <code>.bak-…</code>), then restart the bridge.
+        It only edits the file: the motors' CAN ids are never changed.</li>
+    <li>Keys: <kbd>←</kbd>/<kbd>→</kbd> previous / next place, <kbd>Del</kbd> no motor, <kbd>Esc</kbd> deselect.</li>
+   </ol>
+   <p class="dim" style="margin:6px 0 0">Do not run this while bridge.py drives the motors.</p>
+  </section>
+ </div>
+</main>
+<div id="ghost"></div>
+<script>
+const $=id=>document.getElementById(id);
+const COLORS=["var(--l0)","var(--l1)","var(--l2)"];
+let D=null;          // /api/data
+let asg={};          // slot id -> {bus, can_id} | null
+let sel=null;        // selected slot id
+let answers=null;    // Set("bus/id") from the last scan, or null
+let dirty=false, busy=false;
+let rot=0; try{rot=+localStorage.getItem("mapper_rot")||0}catch(e){}
+
+const K=(bus,id)=>bus+"/"+id;
+const hasLim=a=>!!(a&&D.buses.includes(a.bus)&&D.limits[String(a.can_id)]);
+const placeOf=(bus,id)=>D.slots.find(s=>asg[s.id]&&asg[s.id].bus===bus&&asg[s.id].can_id===id)||null;
+const slotById=id=>D.slots.find(s=>s.id===id);
+const limitIds=()=>Object.keys(D.limits).map(Number).sort((x,y)=>x-y);
+
+function msg(t,cls=""){const e=$("msg");e.textContent=t;e.className=cls;}
+async function api(path,body){
+  const r=await fetch(path,body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({ok:false,error:"bad reply"}));
+  if(!r.ok||j.ok===false) throw new Error(j.error||("HTTP "+r.status));
+  return j;
+}
+function setDirty(v){dirty=v;$("save").classList.toggle("dirty",v);$("save").textContent=v?"Save *":"Save";}
+
+function prefillFree(){
+  // places without a motor get their default id, unless that id is already used somewhere
+  let n=0;
+  for(const s of D.slots){
+    if(asg[s.id]||s.def_id==null) continue;
+    if(!placeOf(s.def_bus,s.def_id)){asg[s.id]={bus:s.def_bus,can_id:s.def_id};n++;}
+  }
+  return n;
+}
+async function load(){
+  D=await api("/api/data");
+  $("path").textContent=D.layout_path; $("bus0").textContent=D.buses[0];
+  $("jog").value=$("jog").value||D.jog_mm;
+  for(const l of [0,1,2]){const L=D.layer_length_mm[String(l)];$("len"+l).textContent=L!=null?(L/10)+" cm":"–";}
+  const buses=[...new Set([...D.buses,...D.slots.map(s=>s.def_bus)])];
+  $("busin").innerHTML=buses.map(b=>`<option>${b}</option>`).join("");
+  $("scan").disabled=!D.can;
+  asg={}; sel=null; for(const s of D.slots) asg[s.id]=null;
+  for(const a of D.layout) if(a.id in asg) asg[a.id]={bus:a.bus,can_id:a.can_id};
+  const n=prefillFree();
+  setDirty(n>0); render();
+  msg(`${D.layout.length} places from the file`+(n?`, ${n} prefilled with the default ids (not saved yet)`:"")+
+      `. Motors with limits: ${limitIds().join(" ")||"none"}`);
+}
+
+// ---------- drawing ----------
+function render(){
+  const rmax=Math.max(...D.slots.map(s=>s.radius_mm)), sc=470/rmax;
+  let h="";
+  for(const r of [...new Set(D.slots.map(s=>s.radius_mm))]) h+=`<circle r="${r*sc}" fill="none" stroke="#2a313c"/>`;
+  for(const a of [0,90,180,270]){const ra=(a+rot)*Math.PI/180;
+    h+=`<text x="${530*Math.cos(ra)}" y="${-530*Math.sin(ra)}" fill="#8b95a5" font-size="22" text-anchor="middle" dominant-baseline="central">${a}°</text>`;}
+  for(const s of D.slots){
+    const ra=(s.angle_deg+rot)*Math.PI/180, x=s.radius_mm*sc*Math.cos(ra), y=-s.radius_mm*sc*Math.sin(ra);
+    const a=asg[s.id], col=COLORS[s.layer]||"#888", ok=hasLim(a), isSel=s.id===sel;
+    const L=D.layer_length_mm[String(s.layer)];
+    const ans=a&&answers?(answers.has(K(a.bus,a.can_id))?" · answers":" · no answer"):"";
+    const tip=`${s.id}: ${a?K(a.bus,a.can_id)+(ok?" (limits ok)":" (not driven: no limits or bus not used)")+ans:"no motor"}${L!=null?" · travel "+L+" mm":""}`;
+    const dash=a&&a.bus!==D.buses[0]&&!isSel?' stroke-dasharray="6 4"':"";
+    // invisible bigger circle = easier drop target
+    h+=`<g class="slot${a?" has":""}" data-id="${s.id}"><title>${tip}</title>`+
+       `<circle cx="${x}" cy="${y}" r="34" fill="transparent" stroke="none"/>`+
+       `<circle cx="${x}" cy="${y}" r="${a?27:16}" fill="${a?(ok?col:"#3a4250"):"#0e1116"}" fill-opacity="${ok?0.9:1}"`+
+       ` stroke="${isSel?"#fff":col}" stroke-width="${isSel?6:2}"${dash}/>`+
+       (a?(a.bus!==D.buses[0]
+          ?`<text x="${x}" y="${y-9}" fill="#aab3c2" style="font-size:10px">${a.bus}</text><text x="${x}" y="${y+7}" fill="${ok?"#000":"#aab3c2"}">${a.can_id}</text>`
+          :`<text x="${x}" y="${y}" fill="${ok?"#000":"#aab3c2"}">${a.can_id}</text>`):"")+`</g>`;
+  }
+  $("top").innerHTML=h;
+  renderSide();
+}
+function renderSide(){
+  const used=D.slots.filter(s=>asg[s.id]).length, driven=D.slots.filter(s=>hasLim(asg[s.id])).length;
+  $("summary").textContent=`${used}/${D.slots.length} places have an id · ${driven} driven`;
+  const s=sel&&slotById(sel), a=s&&asg[s.id];
+  $("place").textContent=s?s.id:"—";
+  if(s){
+    $("busin").value=a?a.bus:s.def_bus;
+    if(document.activeElement!==$("idin")) $("idin").value=a?a.can_id:"";
+    const L=D.layer_length_mm[String(s.layer)];
+    $("placeinfo").textContent=`ring L${s.layer} at ${s.angle_deg}°, travel ${L??"?"} mm · default id ${K(s.def_bus,s.def_id)} · `+
+      (a?(hasLim(a)?`motor ${K(a.bus,a.can_id)} has limits`:`${K(a.bus,a.can_id)}: no limits or bus not used -> not driven`):"no motor");
+  } else {$("idin").value="";$("placeinfo").textContent="Click a place on the top view.";}
+  for(const b of ["apply","clear","idin","busin"]) $(b).disabled=!s;
+  $("wig").disabled=!s||!D.can||busy||!hasLim(a);
+  let c="";
+  for(const bus of D.buses) for(const id of limitIds()){
+    const p=placeOf(bus,id), ans=answers?(answers.has(K(bus,id))?'<span class="ans">✓ </span>':'<span class="noans">✗ </span>'):"";
+    const cur=a&&a.bus===bus&&a.can_id===id;
+    c+=`<span class="chip${p?"":" free"}${cur?" cur":""}" data-bus="${bus}" data-id="${id}" title="drag ${K(bus,id)} onto its place">`+
+       `<b>${D.buses.length>1?bus+"/":""}${id}</b>${ans}${p?"@ "+p.id:"not placed"}</span>`;
+  }
+  $("chips").innerHTML=c||'<span class="dim">motor_limits.json has no motors</span>';
+}
+
+// ---------- editing ----------
+function select(id){sel=id;render();}
+function step(d){
+  // next / previous place: same ring by angle, then the next ring
+  const order=[...D.slots].sort((a,b)=>a.layer-b.layer||a.angle_deg-b.angle_deg);
+  const i=order.findIndex(s=>s.id===sel);
+  select(order[(i+d+order.length)%order.length].id);
+}
+function setPlace(slotId,bus,id){
+  // slotId gets bus/id; the place that had bus/id before gets slotId's old id (swap)
+  const old=asg[slotId], other=id==null?null:placeOf(bus,id);
+  if(old&&id!=null&&old.bus===bus&&old.can_id===id){msg(`${slotId} already has ${K(bus,id)}`);return;}
+  asg[slotId]=id==null?null:{bus,can_id:id};
+  if(other&&other.id!==slotId){
+    asg[other.id]=old?{...old}:null;
+    msg(`${slotId} = ${K(bus,id)} · ${other.id} = ${old?K(old.bus,old.can_id):"no motor"} (swapped)`,"ok");
+  } else {
+    msg(`${slotId} = ${id==null?"no motor":K(bus,id)}`+(old&&id!=null?` (${K(old.bus,old.can_id)} is no longer placed)`:"")+
+        (id!=null&&!hasLim({bus,can_id:id})?"  · not driven: no limits / bus not used":""),"ok");
+  }
+  setDirty(true);
+}
+function applyInput(){
+  if(!sel) return;
+  const v=$("idin").value.trim();
+  if(v===""){setPlace(sel,null,null);render();return;}
+  const id=parseInt(v);
+  if(!(id>=1&&id<=32)){msg("id must be 1..32","err");return;}
+  setPlace(sel,$("busin").value,id); $("idin").blur(); step(1);
+}
+async function wiggle(){
+  const a=sel&&asg[sel]; if(!a||busy||!D.can||!hasLim(a)) return;
+  busy=true; renderSide(); msg(`${sel} (${K(a.bus,a.can_id)}): wiggling…`);
+  try{const r=await api("/api/wiggle",{bus:a.bus,can_id:a.can_id,mm:+$("jog").value||D.jog_mm});
+      msg(`${sel}: ${r.msg}\nDid the sphere at ${sel} move? If not, drag the right id onto it.`,"ok");}
+  catch(e){msg(`${sel}: ${e.message}`,"err");}
+  finally{busy=false;renderSide();}
+}
+
+// ---------- drag & drop (pointer events: works for the SVG places and the chips, mouse and touch) ----------
+let drag=null;   // {bus, id, from (slot id or null), x0, y0, moved, click}
+const ghost=$("ghost");
+function dropTarget(x,y){
+  const el=document.elementFromPoint(x,y);
+  if(!el) return null;
+  const g=el.closest(".slot"); if(g) return {slot:g.dataset.id,el:g};
+  const box=el.closest("#chipbox"); if(box) return {chips:true,el:box};
+  return null;
+}
+let overEl=null;
+function setOver(el){if(overEl&&overEl!==el) overEl.classList.remove("over"); overEl=el; if(el) el.classList.add("over");}
+$("chips").addEventListener("pointerdown",e=>{
+  const c=e.target.closest(".chip"); if(!c||e.button!==0) return;
+  e.preventDefault();
+  drag={bus:c.dataset.bus,id:+c.dataset.id,from:null,x0:e.clientX,y0:e.clientY,moved:false,
+        click:()=>{const p=placeOf(c.dataset.bus,+c.dataset.id);
+                   if(p) select(p.id); else msg(`${K(c.dataset.bus,c.dataset.id)} is not placed: drag it onto its place`);}};
+});
+$("top").addEventListener("pointerdown",e=>{
+  const g=e.target.closest(".slot"); if(!g||e.button!==0) return;
+  e.preventDefault();
+  const id=g.dataset.id, a=asg[id];
+  drag={bus:a&&a.bus,id:a&&a.can_id,from:id,x0:e.clientX,y0:e.clientY,moved:false,click:()=>select(sel===id?null:id)};
+});
+document.addEventListener("pointermove",e=>{
+  if(!drag) return;
+  if(!drag.moved){
+    if(Math.hypot(e.clientX-drag.x0,e.clientY-drag.y0)<6||drag.id==null) return;   // empty place: nothing to drag
+    drag.moved=true; ghost.textContent=drag.id; ghost.style.display="flex"; document.body.style.cursor="grabbing";
+  }
+  ghost.style.left=e.clientX+"px"; ghost.style.top=e.clientY+"px";
+  const t=dropTarget(e.clientX,e.clientY);
+  setOver(t&&!(t.chips&&!drag.from)&&t.slot!==drag.from?t.el:null);
+});
+function endDrag(e,cancel){
+  if(!drag) return;
+  const d=drag; drag=null;
+  ghost.style.display="none"; document.body.style.cursor=""; setOver(null);
+  if(cancel) return;
+  if(!d.moved){d.click();return;}
+  const t=dropTarget(e.clientX,e.clientY);
+  if(!t) return;
+  if(t.slot&&t.slot!==d.from){setPlace(t.slot,d.bus,d.id);sel=t.slot;render();}
+  else if(t.chips&&d.from){setPlace(d.from,null,null);render();}
+}
+document.addEventListener("pointerup",e=>endDrag(e,false));
+document.addEventListener("pointercancel",e=>endDrag(e,true));
+
+// ---------- buttons / keys ----------
+$("apply").onclick=applyInput;
+$("clear").onclick=()=>{if(sel){setPlace(sel,null,null);render();}};
+$("wig").onclick=wiggle;
+$("idin").addEventListener("keydown",e=>{
+  if(e.key==="Enter"){e.preventDefault();applyInput();}
+  else if(e.key==="Escape"){$("idin").blur();select(null);}
+});
+$("scan").onclick=async()=>{
+  if(busy) return; busy=true; $("scan").disabled=true; msg("scanning ids 1..32 (read-only) …");
+  try{const r=await api("/api/scan",{}); answers=new Set(r.found.map(f=>K(f.bus,f.can_id)));
+      const bad=r.found.filter(f=>f.status!=="ok").map(f=>`${K(f.bus,f.can_id)}: ${f.status}`);
+      msg(`answering: ${r.found.map(f=>K(f.bus,f.can_id)).join(" ")||"none"}`+(bad.length?"\n"+bad.join("\n"):""),bad.length?"err":"ok");}
+  catch(e){msg("scan: "+e.message,"err");}
+  finally{busy=false;$("scan").disabled=!D.can;render();}
+};
+$("prefill").onclick=()=>{
+  if(!confirm("Give every place its default id again (your changes are lost)?")) return;
+  for(const s of D.slots) asg[s.id]=null;
+  prefillFree(); setDirty(true); render(); msg("every place has its default id (not saved yet)");
+};
+$("save").onclick=async()=>{
+  const assign=D.slots.filter(s=>asg[s.id]).map(s=>({id:s.id,bus:asg[s.id].bus,can_id:asg[s.id].can_id}));
+  try{const r=await api("/api/save",{assign});setDirty(false);
+      msg(`saved ${r.n} places to ${D.layout_path}`+(r.backup?` (old file: ${r.backup})`:"")+". Restart the bridge to use it.","ok");}
+  catch(e){msg("save: "+e.message,"err");}
+};
+$("reload").onclick=()=>{if(!dirty||confirm("Drop the unsaved changes?")) load().catch(e=>msg(e.message,"err"));};
+$("rot").onclick=()=>{rot=(rot+90)%360;try{localStorage.setItem("mapper_rot",rot)}catch(e){}render();};
+document.addEventListener("keydown",e=>{
+  if(["INPUT","SELECT"].includes(e.target.tagName)) return;
+  if(e.key==="Escape") select(null);
+  else if(e.key==="w"||e.key==="W") wiggle();
+  else if(e.key==="Delete"){if(sel){setPlace(sel,null,null);render();}}
+  else if(e.key==="ArrowRight"){e.preventDefault();step(1);}
+  else if(e.key==="ArrowLeft"){e.preventDefault();step(-1);}
+});
+window.addEventListener("beforeunload",e=>{if(dirty){e.preventDefault();e.returnValue="";}});
+load().catch(e=>msg("load: "+e.message,"err"));
+</script>
+</body></html>

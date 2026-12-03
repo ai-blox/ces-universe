@@ -111,6 +111,8 @@ cd /home/root/axelera/motor
 
 # limits: automatic (free shaft -> move to the bottom by hand -> Enter -> zero -> drives up until it hits)
 python3 init_motor.py --id 2 --auto --max-current 0.5 --speed 30
+# several motors: all off -> move them ALL to the bottom by hand -> Enter -> each climbs in turn
+python3 init_motor.py --id 2 26 3 --auto --max-current 0.5 --speed 30
 # limits: manual (arrow keys to jog, u / d to set the limits, i to change the ID)
 python3 init_motor.py --id 2
 

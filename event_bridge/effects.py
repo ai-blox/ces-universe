@@ -56,6 +56,18 @@ def follow_hands(m, t, ctx, p):
     return p.get("base", 0.05) + v
 
 
+def hands_level(m, t, ctx, p):
+    """Every sphere at the same height, following the highest visible hand (no direction): hand at
+    p.low (default 0.35 = detection hand_up_at) -> bottom (0), hand at p.high (default 0.9) -> top (1),
+    linear in between. Hand height from ctx hands[side]["height"] (0 = hip, 1 = full up).
+    p: low, high."""
+    hs = [h["height"] for h in (ctx.get("hands") or {}).values() if h is not None]
+    if not hs:
+        return 0.0
+    lo, hi = p.get("low", 0.35), p.get("high", 0.9)
+    return min(max((max(hs) - lo) / max(hi - lo, 1e-6), 0.0), 1.0)
+
+
 def rings(m, t, ctx, p):
     """A fixed height per ring. p: levels {"<layer>": 0..1}, default (other rings)."""
     return p.get("levels", {}).get(str(m["layer"]), p.get("default", 0.0))
@@ -83,6 +95,6 @@ def full_wave_duration(ctx, p):
     return _full_wave_period(ctx, p) * (1.0 + p.get("spread", 0.6)) + 0.2
 
 
-EFFECTS = {f.__name__: f for f in (level, breathe, wave, ripple, follow, follow_hands, full_wave, rings)}
+EFFECTS = {f.__name__: f for f in (level, breathe, wave, ripple, follow, follow_hands, hands_level, full_wave, rings)}
 # effects that can size a one-shot rule themselves (rule "duration_s": "auto") and fix their period at start
 AUTO = {"full_wave": (full_wave_duration, _full_wave_period)}

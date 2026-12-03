@@ -14,15 +14,16 @@ import json
 # count, ring radius (mm), first motor angle (deg), CAN bus.
 # Two inner rings share can0, outer ring on can1. CAN IDs are numbered per bus starting at
 # FIRST_CAN_ID, ring by ring (inner first), by increasing angle. RMD motors accept IDs 1..32.
+# length_mm = travel of the spheres on that ring (max_length_mm), same as event_bridge config.json
+# "layer_length_mm": inner 26.5 cm, middle 20.5 cm, outer 8.5 cm.
 LAYERS = [
-    {"count": 8,  "radius_mm": 150, "start_angle_deg": 0.0, "bus": "can0"},
-    {"count": 16, "radius_mm": 300, "start_angle_deg": 0.0, "bus": "can0"},
-    {"count": 24, "radius_mm": 450, "start_angle_deg": 0.0, "bus": "can1"},
+    {"count": 8,  "radius_mm": 150, "start_angle_deg": 0.0, "bus": "can0", "length_mm": 265.0},
+    {"count": 16, "radius_mm": 300, "start_angle_deg": 0.0, "bus": "can0", "length_mm": 205.0},
+    {"count": 24, "radius_mm": 450, "start_angle_deg": 0.0, "bus": "can1", "length_mm": 85.0},
 ]
 FIRST_CAN_ID = 2
 MAX_CAN_ID = 32
 MIN_LENGTH_MM = 0.0      # sphere position when fully down (height above the plate)
-MAX_LENGTH_MM = 300.0    # sphere position when fully up
 START_POSITION_MM = 0.0
 
 
@@ -52,7 +53,7 @@ def build():
                 "angle_deg": round(angle, 3),
                 "radius_mm": L["radius_mm"],
                 "min_length_mm": MIN_LENGTH_MM,
-                "max_length_mm": MAX_LENGTH_MM,
+                "max_length_mm": MIN_LENGTH_MM + L["length_mm"],
                 "current_position_mm": START_POSITION_MM,
             })
     return {

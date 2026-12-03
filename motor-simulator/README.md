@@ -36,13 +36,13 @@ Spacing: L0 every 45°, L1 every 22.5°, L2 every 15°.
 
 ```json
 {"id": "L1@22.5", "bus": "can0", "can_id": 11, "layer": 1, "angle_deg": 22.5,
- "radius_mm": 300, "min_length_mm": 0, "max_length_mm": 300, "current_position_mm": 0}
+ "radius_mm": 300, "min_length_mm": 0, "max_length_mm": 205, "current_position_mm": 0}
 ```
 
 - Position = height of the sphere above the plate in mm: `min_length_mm` = down, `max_length_mm` = up.
 - `current_position_mm` is the start position. Running states are not written back to the file.
 - Defaults: rings at 150 / 300 / 450 mm radius (about the same spacing, ~118 mm, on every ring),
-  range 0–300 mm, sphere 30 mm.
+  travel per ring 265 / 205 / 85 mm (inner / middle / outer), sphere 30 mm.
 - CAN buses: the two inner rings on `can0` (L0 = IDs 2–9, L1 = IDs 10–25), the outer ring on `can1`
   (L2 = IDs 2–25). IDs start at 2 on each bus and increase with the angle (RMD motors accept 1–32).
 

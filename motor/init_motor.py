@@ -26,7 +26,12 @@ only stopped when it does not answer for --comm-timeout seconds.
   1. motor off (shaft free): move it by hand to the bottom, press Enter
   2. that point is written to ROM as the motor zero (0x64 + reset) = LOWER limit 0 deg
   3. slow speed upward until the torque current exceeds --max-current (or the shaft
-     stalls) = it hit something; stop, back off --backoff deg, that is the UPPER limit
+     stalls) = it hit something; stop, back off --backoff deg (20), that is the UPPER limit;
+     then roll back --rollback deg (360) so the motor does not rest at the top
+--auto --id 2 26 3: several motors. All are switched off, you move ALL of them by hand to
+  the bottom and press Enter once; each is zeroed, then they climb ONE AFTER THE OTHER (in
+  the given order). A motor that fails is reported (asks whether to go on with the next);
+  a summary is printed at the end, exit code 1 if any motor failed.
 --set-id (alias --new-id): change the ID without the UI (addressed 0x20/0x05, other motors
 untouched, refused if the new ID is already on the bus). Also enables the CAN ID filter
 (broadcast ignore). The new ID is not read back: both changes only take effect after a power
@@ -35,6 +40,7 @@ cycle. The limits entry follows the motor to the new ID.
 Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
         python3 init_motor.py --id 2 --set-id 4
         python3 init_motor.py --port can0 --id 2 --auto [--max-current 0.5] [--speed 150]
+        python3 init_motor.py --id 2 26 3 --auto
 """
 import argparse
 import curses
@@ -269,20 +275,62 @@ class App:
             pass
 
 
-def auto_setup(m: RMDMotor, a):
-    """--auto: zero by hand at the bottom, then find the top by driving into it."""
-    print(f"model {m.read_model()}  ID {m.id}  {m.read_status()}")
-    m.off()
-    input("Motor OFF, shaft is free. Move it by hand to the bottom (zero) position, then press Enter...")
-    print("writing current position to ROM as motor zero (0x64) and resetting the motor...")
+class SetupError(Exception):
+    """One motor's --auto setup failed (the motor is stopped)."""
+
+
+def auto_setup(motors, a):
+    """--auto for one or more motors: all off, the user moves ALL of them by hand to the
+    bottom, then each is zeroed there and, one after the other, driven up to find its top.
+    Returns {motor_id: "ok ..." | "FAILED: ..."}."""
+    for m in motors:
+        print(f"model {m.read_model()}  ID {m.id}  {m.read_status()}")
+        m.off()
+    ids = ", ".join(str(m.id) for m in motors)
+    input(f"Motor(s) {ids} OFF, shafts are free. Move them ALL by hand to the bottom (zero) "
+          f"position, then press Enter...")
+    zeros = {}
+    for m in motors:
+        try:
+            zeros[m.id] = zero_motor(m)
+        except SetupError as e:
+            zeros[m.id] = e
+    results = {}
+    for i, m in enumerate(motors):
+        print(f"\n=== motor {m.id} ({i + 1}/{len(motors)}) ===")
+        if isinstance(zeros[m.id], SetupError):
+            results[m.id] = f"FAILED: {zeros[m.id]}"
+        else:
+            try:
+                upper = climb(m, zeros[m.id], a)
+                results[m.id] = f"ok: {zeros[m.id]:.2f} .. {upper:.2f} deg"
+            except SetupError as e:
+                results[m.id] = f"FAILED: {e}"
+        print(f"motor {m.id}: {results[m.id]}")
+        if results[m.id].startswith("FAILED") and i < len(motors) - 1:
+            ans = input("Continue with the next motor? [Enter = yes, q = stop here] ")
+            if ans.strip().lower().startswith("q"):
+                for rest in motors[i + 1:]:
+                    results[rest.id] = "skipped"
+                break
+    return results
+
+
+def zero_motor(m: RMDMotor) -> float:
+    """Write the current (hand-set bottom) position as motor zero = LOWER limit."""
+    print(f"motor {m.id}: writing current position to ROM as motor zero (0x64) and resetting...")
     m.set_zero()
     zero = m.read_multi_turn_angle()
-    print(f"multi-turn angle after reset: {zero:.2f} deg")
+    print(f"motor {m.id}: multi-turn angle after reset: {zero:.2f} deg")
     if abs(zero) > 1.0:
-        raise SystemExit(f"zero did not take effect (angle {zero:.2f}); aborting, nothing moved")
+        raise SetupError(f"zero did not take effect (angle {zero:.2f}); nothing moved")
     m.set_max_negative_angle(zero)
-    limits = {"lower_deg": round(zero, 2)}
+    return zero
 
+
+def climb(m: RMDMotor, zero: float, a) -> float:
+    """Drive up from the zero until it hits something; back off, store and return the upper limit."""
+    limits = {"lower_deg": round(zero, 2)}
     print(f"moving up at {a.speed} dps until current > {a.max_current} A "
           f"(max travel {a.max_travel} deg, Ctrl+C stops)")
     hit, reason = None, ""
@@ -330,20 +378,29 @@ def auto_setup(m: RMDMotor, a):
     if lost:
         print(f"({lost} lost CAN exchanges during the climb, tolerated)")
     if hit is None:
-        raise SystemExit(f"stopped: {reason}; upper limit NOT set (lower = zero is saved in the motor)")
+        raise SetupError(f"stopped: {reason}; upper limit NOT set (lower = zero is saved in the motor)")
 
     upper = round(hit - a.backoff, 2)
-    print(f"hit at {hit - zero:.2f} deg ({reason}); backing off {a.backoff} deg")
+    print(f"motor {m.id}: hit at {hit - zero:.2f} deg ({reason}); backing off {a.backoff} deg")
     m.move_absolute(upper, max(1, int(a.speed)))
     m.wait_until_still(timeout=5)
     m.safe_stop()
     if upper <= zero:
-        raise SystemExit(f"upper limit {upper:.2f} is not above zero; limits NOT saved")
+        raise SetupError(f"upper limit {upper:.2f} is not above zero; limits NOT saved")
     m.set_max_positive_angle(upper)
     limits.update(upper_deg=upper, written_at=time.strftime("%Y-%m-%d %H:%M:%S"))
     save_motor_limits(m.id, limits)
-    print(f"limits: lower {zero:.2f}, upper {upper:.2f} deg (range {upper - zero:.2f}) "
-          f"-> motor flash + {os.path.basename(LIMITS_FILE)}. Motor holding at the upper limit.")
+    print(f"motor {m.id} limits: lower {zero:.2f}, upper {upper:.2f} deg (range {upper - zero:.2f}) "
+          f"-> motor flash + {os.path.basename(LIMITS_FILE)}")
+    rest = round(max(zero, upper - a.rollback), 2)      # inside [zero, upper] by construction
+    if rest < upper:
+        print(f"motor {m.id}: rolling back {upper - rest:.2f} deg to {rest:.2f} deg "
+              f"(not resting at the top)")
+        m.move_absolute(rest, max(1, int(a.speed)))
+        m.wait_until_still(timeout=(upper - rest) / max(1.0, a.speed) * 2 + 5)
+        m.safe_stop()
+    print(f"motor {m.id}: holding at {m.read_multi_turn_angle():.2f} deg")
+    return upper
 
 
 def check_new_id(m: RMDMotor, new: int):
@@ -379,13 +436,47 @@ def write_new_id(m: RMDMotor, new: int) -> str:
             f"please restart the motor to test changes")
 
 
+def auto_multi(a):
+    """--auto with several --id: check all answer, CAN filter on, then auto_setup on all."""
+    motors = []
+    try:
+        for mid in a.id:
+            motors.append(RMDMotor(a.port, mid, a.baud))
+        on_bus = motors[0].scan_ids(a.id)
+        missing = [i for i in a.id if i not in on_bus]
+        if missing:
+            raise SystemExit(f"motor ID(s) {missing} do not answer on {a.port} (found {on_bus})")
+        if motors[0].can and not a.no_can_filter:
+            for m in motors:
+                m.set_can_filter(True)
+            print(f"motors {a.id}: CAN ID filter on (ignores 0x300 broadcasts; active after power cycle)")
+        try:
+            results = auto_setup(motors, a)
+        finally:
+            for m in motors:
+                try:
+                    m.safe_stop()
+                except Exception as e:
+                    print(f"WARNING: motor {m.id} stop failed ({e})")
+        print("\nsummary:")
+        for mid in a.id:
+            print(f"  motor {mid:3d}: {results.get(mid, 'skipped')}")
+        if any(not r.startswith("ok") for r in results.values()) or len(results) < len(a.id):
+            raise SystemExit(1)
+    finally:
+        for m in motors:
+            m.close()
+
+
 def main():
     global LIMITS_FILE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", default="can0", help="can0 (SocketCAN) or /dev/ttyUSB0 (RS485)")
     ap.add_argument("--baud", type=int, default=115200)
-    ap.add_argument("--id", type=int,
-                    help="motor ID (default: scan the bus; required if several motors answer)")
+    ap.add_argument("--id", type=int, nargs="+",
+                    help="motor ID (default: scan the bus; required if several motors answer). "
+                         "With --auto several IDs may be given: all are put down by hand, then "
+                         "each climbs to its top one after the other")
     ap.add_argument("--set-id", "--new-id", dest="new_id", type=int,
                     help="change the ID of motor --id to this value, enable the CAN ID filter, "
                          "and exit (no UI; needs --id; power-cycle afterwards)")
@@ -398,8 +489,11 @@ def main():
                     help="--auto: upward speed in dps (default 150)")
     ap.add_argument("--max-travel", type=float, default=5000,
                     help="--auto: stop if nothing is hit within this many deg (default 5000)")
-    ap.add_argument("--backoff", type=float, default=2.0,
-                    help="--auto: deg to back off from the hit point = upper limit (default 2)")
+    ap.add_argument("--rollback", type=float, default=360.0,
+                    help="--auto: after the setup, move down this many deg from the upper limit "
+                         "so the motor does not rest at the top (default 360; 0 = stay at the top)")
+    ap.add_argument("--backoff", type=float, default=20.0,
+                    help="--auto: deg to back off from the hit point = upper limit (default 20)")
     ap.add_argument("--comm-timeout", type=float, default=0.5,
                     help="--auto: stop if the motor doesn't answer for this many s (default 0.5)")
     ap.add_argument("--no-can-filter", action="store_true",
@@ -410,8 +504,14 @@ def main():
     LIMITS_FILE = a.limits
     if a.new_id is not None and a.id is None:
         ap.error("--set-id needs --id (the motor's current ID)")
+    if a.id and len(a.id) > 1:
+        if not a.auto:
+            ap.error("several --id values only work with --auto")
+        if len(set(a.id)) != len(a.id):
+            ap.error(f"duplicate IDs in --id {a.id}")
+        return auto_multi(a)
 
-    m = RMDMotor(a.port, a.id or 1, a.baud)
+    m = RMDMotor(a.port, a.id[0] if a.id else 1, a.baud)
     try:
         if a.id is None:
             found = m.scan_ids()
@@ -419,8 +519,8 @@ def main():
                 raise SystemExit(f"motors answering on {a.port}: {found or 'none'}; "
                                  f"pass --id N to pick one")
             m.id = found[0]
-        elif a.id not in m.scan_ids([a.id]):
-            raise SystemExit(f"motor ID {a.id} does not answer on {a.port}")
+        elif m.id not in m.scan_ids([m.id]):
+            raise SystemExit(f"motor ID {m.id} does not answer on {a.port}")
         if a.new_id is not None:
             err = check_new_id(m, a.new_id)
             if err:
@@ -435,9 +535,11 @@ def main():
             print(f"motor {m.id}: CAN ID filter on (ignores 0x300 broadcasts; active after power cycle)")
         if a.auto:
             try:
-                auto_setup(m, a)
+                res = auto_setup([m], a)[m.id]
             finally:
                 m.safe_stop()
+            if not res.startswith("ok"):
+                raise SystemExit(res)
             return
         app = None
 

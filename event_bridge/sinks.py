@@ -5,7 +5,9 @@
     motors      real RMD motors over CAN (../motor/rmd.py), limits from ../motor/motor_limits.json
     both        simulator (full layout) + the real motors (their own layout, matched by motor id)
 """
+import collections
 import json
+import math
 import os
 import sys
 import time
@@ -31,6 +33,17 @@ def load_layout(path=None, simulator_url=None):
     return cfg["motors"]
 
 
+def apply_layer_lengths(motors, lengths):
+    """Travel of each ring (config "layer_length_mm", {"<layer>": mm}): max_length_mm = min_length_mm
+    + that length, so no effect, rule or sink can ask a motor to go further. Layers not listed keep
+    the layout's value. Returns the motors (changed in place)."""
+    for m in motors:
+        L = (lengths or {}).get(str(m["layer"]))
+        if L is not None:
+            m["max_length_mm"] = float(m.get("min_length_mm", 0.0)) + float(L)
+    return motors
+
+
 class SimulatorSink:
     def __init__(self, url):
         self.url = url.rstrip("/")
@@ -54,9 +67,10 @@ class PrintSink:
 
 
 class MotorSink:
-    """Real motors. A layout motor's height min..max_length_mm maps linearly onto its
-    lower..upper limit (deg) from motor_limits.json. Each send() is one 0xA4 position command per
-    motor (no waiting).
+    """Real motors. Height mm above min_length_mm -> lower_deg (from motor_limits.json) + mm x
+    deg_per_mm (360 / (cm_per_turn x 10), default 4 cm per turn = 9 deg/mm), capped at
+    max_length_mm (= the ring length, see apply_layer_lengths) and at upper_deg. So a motor never
+    travels more than its ring length. Each send() is one 0xA4 position command per motor (no waiting).
 
     Smooth tracking: the motors' position acceleration is 60000 dps/s, so sending "where it should
     be now" at full speed every tick makes the motor jump there and stop -> 20 Hz stop-and-go
@@ -65,36 +79,64 @@ class MotorSink:
     estimated from the commands sent (it follows them nearly instantly). So the motor moves
     continuously and only really stops when the target stops. Speed capped at max_speed_mm_s.
 
-    Safety: a motor without limits, or whose angle is outside its limits at start, is not driven.
-    Every `check_s` the angle is read; a motor found past a limit by more than GUARD_DEG is stopped
-    and dropped. close() stops every motor (safe_stop)."""
+    Safety (every move goes through ../motor/limited_motor.py LimitedMotor):
+    - Only motors whose CAN id is in motor_limits.json AND whose bus is in `buses` (config, default
+      ["can0"]: the bus the limits were measured on) are touched. For any other place no CAN frame
+      is ever sent (no motor object is even created). A (bus, id) listed on two places is not driven.
+    - Each driven motor gets a LimitedMotor with lower = lower_deg and upper = min(upper_deg,
+      lower + ring length): every command is clamped to that range by LimitedMotor.go_abs before it
+      is sent, so an order above the limit aims for the limit only.
+    - A motor that does not answer, or is outside its limits at start, is not driven. Every
+      `check_s` the angle is read; a motor found past a limit by more than GUARD_DEG is stopped and
+      dropped. close() stops every motor (safe_stop)."""
 
     GUARD_DEG = 5.0
 
     def __init__(self, s, motors):
         sys.path.insert(0, MOTOR_DIR)
         from rmd import RMDMotor
+        from limited_motor import LimitedMotor
         self.RMDMotor = RMDMotor
         limits_path = s.get("limits") or os.path.join(MOTOR_DIR, "motor_limits.json")
         with open(limits_path) as f:
             limits = json.load(f)["motors"]
+        limit_buses = list(s.get("buses", ["can0"]))
+        cm_per_turn = float(s.get("cm_per_turn", 4.0))
+        # what may be driven: in the limits file, on a limits bus, listed once
+        uses = collections.Counter((m.get("bus", "can0"), int(m["can_id"])) for m in motors)
+        no_lim, other_bus = [], []
         self.max_speed_mm_s = float(s.get("max_speed_mm_s", 250))
         self.check_s = float(s.get("check_s", 1.0))
         self.lead_s = float(s.get("lead_s", 0.15))
         self.min_dps = float(s.get("min_dps", 5))
         self.smooth_s = float(s.get("smooth_s", 0.15))        # target low-pass (detection jitter)
         self.deadband_mm = float(s.get("deadband_mm", 1.0))
+        deg_per_mm = 360.0 / (cm_per_turn * 10.0)
         self.buses = {}
-        self.drive = {}          # layout id -> dict(m, lower, upper, mm0, mm1, dps, last, errors)
+        self.drive = {}          # layout id -> dict(lm, m, lower, upper, top, mm0, mm1, dps, last, errors)
+        bad_buses = set()
         for m in motors:
             bus, cid = m.get("bus", "can0"), int(m["can_id"])
+            if bus not in limit_buses:
+                other_bus.append(f"{m['id']}={bus}/{cid}")
+                continue
             lim = limits.get(str(cid))
             if not lim:
-                print(f"[motors] {m['id']} (CAN {bus}/{cid}): NO LIMITS in {limits_path} -> not driven "
-                      f"(run motor/init_motor.py --id {cid} --auto first)", flush=True)
+                no_lim.append(f"{m['id']}={cid}")
+                continue
+            if uses[(bus, cid)] > 1:
+                print(f"[motors] {m['id']}: {bus}/{cid} is on {uses[(bus, cid)]} places in the layout "
+                      f"-> not driven (fix the layout with mapper.py)", flush=True)
+                continue
+            if bus in bad_buses:
                 continue
             if bus not in self.buses:
-                self.buses[bus] = RMDMotor(bus, timeout=float(s.get("timeout_s", 0.02)))
+                try:
+                    self.buses[bus] = RMDMotor(bus, timeout=float(s.get("timeout_s", 0.02)))
+                except OSError as e:
+                    bad_buses.add(bus)
+                    print(f"[motors] bus {bus}: cannot open ({e}) -> its motors are not driven", flush=True)
+                    continue
             mot = RMDMotor.__new__(RMDMotor)        # one socket per bus, shared by its motors
             mot.id, mot.can, mot.ser = cid, self.buses[bus].can, None
             lower, upper = float(lim["lower_deg"]), float(lim["upper_deg"])
@@ -108,14 +150,33 @@ class MotorSink:
                       f"-> not driven (re-home it)", flush=True)
                 continue
             mm0, mm1 = float(m["min_length_mm"]), float(m["max_length_mm"])
-            deg_per_mm = (upper - lower) / (mm1 - mm0)
-            d = dict(m=mot, lower=lower, upper=upper, mm0=mm0, mm1=mm1, deg_per_mm=deg_per_mm,
+            if lower + (mm1 - mm0) * deg_per_mm > upper:
+                cap = mm0 + (upper - lower) / deg_per_mm
+                print(f"[motors] {m['id']} (CAN {cid}): {mm1 - mm0:.0f} mm needs "
+                      f"{(mm1 - mm0) * deg_per_mm:.0f} deg but its limits give {upper - lower:.0f} deg "
+                      f"-> capped at {cap - mm0:.0f} mm", flush=True)
+                mm1 = cap
+            # top = highest commanded angle (ring length); upper stays the safety guard, so a motor
+            # that starts above its ring length is still driven (it is brought down into range)
+            top = min(upper, lower + (mm1 - mm0) * deg_per_mm)
+            # on the 0.01 deg grid of the motor command, inside the limits (so rounding never crosses them)
+            lower, top = math.ceil(lower * 100) / 100, math.floor(top * 100) / 100
+            lm = LimitedMotor(mot, lower, top, cm_per_turn)       # clamps every command to lower..top
+            d = dict(lm=lm, m=mot, lower=lower, upper=upper, top=top, mm0=mm0, mm1=mm1, deg_per_mm=deg_per_mm,
                      dps=max(1, min(65535, round(self.max_speed_mm_s * deg_per_mm))),
                      last=None, errors=0, angle=a, checked=time.time(),
                      want=a, est=a, cmd=a, spd=0.0, t=None, db=self.deadband_mm * deg_per_mm)
             self.drive[m["id"]] = d
-            print(f"[motors] {m['id']} = CAN {bus}/{cid}: {lower:.2f}..{upper:.2f} deg, now {a:.2f} deg "
+            print(f"[motors] {m['id']} = CAN {bus}/{cid}: 0..{mm1 - mm0:.0f} mm = {lower:.2f}..{top:.2f} deg "
+                  f"(limits {lower:.2f}..{upper:.2f}), "
+                  f"now {a:.2f} deg "
                   f"({self._mm(d, a):.0f} mm), max {d['dps']} dps", flush=True)
+        if no_lim:
+            print(f"[motors] {len(no_lim)} places with an id not in {limits_path}: never contacted "
+                  f"(no CAN frame): {' '.join(no_lim)}", flush=True)
+        if other_bus:
+            print(f"[motors] {len(other_bus)} places on a bus other than {'/'.join(limit_buses)} "
+                  f"(config motors.buses): never contacted: {' '.join(other_bus)}", flush=True)
         if not self.drive:
             raise SystemExit("[motors] no motor can be driven")
 
@@ -139,7 +200,7 @@ class MotorSink:
             if d is None:
                 continue
             deg = d["lower"] + (min(max(mm, d["mm0"]), d["mm1"]) - d["mm0"]) * d["deg_per_mm"]
-            deg = min(max(deg, d["lower"]), d["upper"])
+            deg = min(max(deg, d["lower"]), d["top"])
             dt = now - d["t"] if d["t"] else 0.0
             d["t"] = now
             # where the motor should be now (est): it ran toward the last cmd at the last speed
@@ -157,12 +218,13 @@ class MotorSink:
             db = d["db"]
             if abs(v) * self.lead_s < db and abs(err) < db and abs(d["cmd"] - deg) < db:
                 continue                                              # (almost) still and close: no tiny moves
-            cmd = round(min(max(deg + v * self.lead_s, d["lower"]), d["upper"]), 2)
+            cmd = round(min(max(deg + v * self.lead_s, d["lower"]), d["top"]), 2)
             spd = abs(v + err / self.lead_s)       # behind -> faster, ahead -> slower (signed!)
             spd = int(min(max(spd, self.min_dps), d["dps"]))
             try:
                 if (cmd, spd) != d["last"]:
-                    d["m"].move_absolute(cmd, spd)
+                    # through LimitedMotor: clamped to lower..top (prints if it ever has to clamp)
+                    cmd = d["lm"].go_abs(cmd, spd, wait=False)
                     d["last"] = (cmd, spd)
                 d["cmd"], d["spd"] = cmd, spd
                 if now - d["checked"] >= self.check_s:
@@ -217,7 +279,7 @@ def make_sink(cfg, motors=None):
             raise SystemExit("sink both: config 'motors' needs a 'layout'")
         if not os.path.isabs(lay):
             lay = os.path.join(os.path.dirname(os.path.abspath(__file__)), lay)
-        real = load_layout(lay)
+        real = apply_layer_lengths(load_layout(lay), cfg.get("layer_length_mm"))
         ids = {x["id"] for x in motors}
         missing = [x["id"] for x in real if x["id"] not in ids]
         if missing:

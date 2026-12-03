@@ -13,6 +13,7 @@
       "radius_mm": 150,
       "start_angle_deg": 0.0,
       "bus": "can0",
+      "length_mm": 265.0,
       "spacing_deg": 45.0
     },
     {
@@ -21,6 +22,7 @@
       "radius_mm": 300,
       "start_angle_deg": 0.0,
       "bus": "can0",
+      "length_mm": 205.0,
       "spacing_deg": 22.5
     },
     {
@@ -29,6 +31,7 @@
       "radius_mm": 450,
       "start_angle_deg": 0.0,
       "bus": "can1",
+      "length_mm": 85.0,
       "spacing_deg": 15.0
     }
   ],
@@ -41,7 +44,7 @@
       "angle_deg": 0.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -52,7 +55,7 @@
       "angle_deg": 45.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -63,7 +66,7 @@
       "angle_deg": 90.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -74,7 +77,7 @@
       "angle_deg": 135.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -85,7 +88,7 @@
       "angle_deg": 180.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -96,7 +99,7 @@
       "angle_deg": 225.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -107,7 +110,7 @@
       "angle_deg": 270.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -118,7 +121,7 @@
       "angle_deg": 315.0,
       "radius_mm": 150,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 265.0,
       "current_position_mm": 0.0
     },
     {
@@ -129,7 +132,7 @@
       "angle_deg": 0.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -140,7 +143,7 @@
       "angle_deg": 22.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -151,7 +154,7 @@
       "angle_deg": 45.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -162,7 +165,7 @@
       "angle_deg": 67.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -173,7 +176,7 @@
       "angle_deg": 90.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -184,7 +187,7 @@
       "angle_deg": 112.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -195,7 +198,7 @@
       "angle_deg": 135.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -206,7 +209,7 @@
       "angle_deg": 157.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -217,7 +220,7 @@
       "angle_deg": 180.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -228,7 +231,7 @@
       "angle_deg": 202.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -239,7 +242,7 @@
       "angle_deg": 225.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -250,7 +253,7 @@
       "angle_deg": 247.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -261,7 +264,7 @@
       "angle_deg": 270.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -272,7 +275,7 @@
       "angle_deg": 292.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -283,7 +286,7 @@
       "angle_deg": 315.0,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -294,7 +297,7 @@
       "angle_deg": 337.5,
       "radius_mm": 300,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 205.0,
       "current_position_mm": 0.0
     },
     {
@@ -305,7 +308,7 @@
       "angle_deg": 0.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -316,7 +319,7 @@
       "angle_deg": 15.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -327,7 +330,7 @@
       "angle_deg": 30.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -338,7 +341,7 @@
       "angle_deg": 45.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -349,7 +352,7 @@
       "angle_deg": 60.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -360,7 +363,7 @@
       "angle_deg": 75.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -371,7 +374,7 @@
       "angle_deg": 90.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -382,7 +385,7 @@
       "angle_deg": 105.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -393,7 +396,7 @@
       "angle_deg": 120.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -404,7 +407,7 @@
       "angle_deg": 135.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -415,7 +418,7 @@
       "angle_deg": 150.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -426,7 +429,7 @@
       "angle_deg": 165.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -437,7 +440,7 @@
       "angle_deg": 180.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -448,7 +451,7 @@
       "angle_deg": 195.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -459,7 +462,7 @@
       "angle_deg": 210.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -470,7 +473,7 @@
       "angle_deg": 225.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -481,7 +484,7 @@
       "angle_deg": 240.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -492,7 +495,7 @@
       "angle_deg": 255.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -503,7 +506,7 @@
       "angle_deg": 270.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -514,7 +517,7 @@
       "angle_deg": 285.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -525,7 +528,7 @@
       "angle_deg": 300.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -536,7 +539,7 @@
       "angle_deg": 315.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -547,7 +550,7 @@
       "angle_deg": 330.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     },
     {
@@ -558,7 +561,7 @@
       "angle_deg": 345.0,
       "radius_mm": 450,
       "min_length_mm": 0.0,
-      "max_length_mm": 300.0,
+      "max_length_mm": 85.0,
       "current_position_mm": 0.0
     }
   ]
