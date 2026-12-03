@@ -86,9 +86,14 @@ class MotorSink:
     - Each driven motor gets a LimitedMotor with lower = lower_deg and upper = min(upper_deg,
       lower + ring length): every command is clamped to that range by LimitedMotor.go_abs before it
       is sent, so an order above the limit aims for the limit only.
-    - A motor that does not answer, or is outside its limits at start, is not driven. Every
-      `check_s` the angle is read; a motor found past a limit by more than GUARD_DEG is stopped and
-      dropped. close() stops every motor (safe_stop)."""
+    - A motor that does not answer at start is not driven. Every `check_s` the angle is read.
+      A motor found past a limit by more than GUARD_DEG (overshoot at high speed, a push) but by
+      at most `recover_deg` (config, default 360) is RECOVERED: it is sent back to the nearest limit
+      at `recover_dps` (default 360), its angle is read every tick until it is inside again, then
+      normal tracking resumes (same at start). Further out than recover_deg (multi-turn counter
+      jump, wrong limits) the position can't be trusted: the motor is stopped and dropped, as is
+      one that is not back inside after the time the recovery should take + 5 s.
+      close() stops every motor (safe_stop)."""
 
     GUARD_DEG = 5.0
 
@@ -111,6 +116,8 @@ class MotorSink:
         self.min_dps = float(s.get("min_dps", 5))
         self.smooth_s = float(s.get("smooth_s", 0.15))        # target low-pass (detection jitter)
         self.deadband_mm = float(s.get("deadband_mm", 1.0))
+        self.recover_deg = float(s.get("recover_deg", 360.0))
+        self.recover_dps = int(s.get("recover_dps", 360))
         deg_per_mm = 360.0 / (cm_per_turn * 10.0)
         self.buses = {}
         self.drive = {}          # layout id -> dict(lm, m, lower, upper, top, mm0, mm1, dps, last, errors)
@@ -145,9 +152,11 @@ class MotorSink:
             except (TimeoutError, IOError) as e:
                 print(f"[motors] {m['id']} (CAN {cid}): no answer ({e}) -> not driven", flush=True)
                 continue
-            if not lower - self.GUARD_DEG <= a <= upper + self.GUARD_DEG:
-                print(f"[motors] {m['id']} (CAN {cid}): angle {a:.2f} outside limits {lower:.2f}..{upper:.2f} "
-                      f"-> not driven (re-home it)", flush=True)
+            out = self._outside(lower, upper, a)
+            if out > self.recover_deg:
+                print(f"[motors] {m['id']} (CAN {cid}): angle {a:.2f} is {out:.0f} deg outside limits "
+                      f"{lower:.2f}..{upper:.2f} (> recover_deg {self.recover_deg:g}) -> not driven "
+                      f"(re-home it)", flush=True)
                 continue
             mm0, mm1 = float(m["min_length_mm"]), float(m["max_length_mm"])
             if lower + (mm1 - mm0) * deg_per_mm > upper:
@@ -165,8 +174,15 @@ class MotorSink:
             d = dict(lm=lm, m=mot, lower=lower, upper=upper, top=top, mm0=mm0, mm1=mm1, deg_per_mm=deg_per_mm,
                      dps=max(1, min(65535, round(self.max_speed_mm_s * deg_per_mm))),
                      last=None, errors=0, angle=a, checked=time.time(),
-                     want=a, est=a, cmd=a, spd=0.0, t=None, db=self.deadband_mm * deg_per_mm)
+                     want=a, est=a, cmd=a, spd=0.0, t=None, db=self.deadband_mm * deg_per_mm,
+                     recover=None)
             self.drive[m["id"]] = d
+            if out > self.GUARD_DEG:
+                try:
+                    self._start_recovery(m["id"], d, a, time.time())
+                except (TimeoutError, IOError) as e:
+                    print(f"[motors] {m['id']} (CAN {cid}): recovery command lost ({e}), retried on the "
+                          f"next send", flush=True)
             print(f"[motors] {m['id']} = CAN {bus}/{cid}: 0..{mm1 - mm0:.0f} mm = {lower:.2f}..{top:.2f} deg "
                   f"(limits {lower:.2f}..{upper:.2f}), "
                   f"now {a:.2f} deg "
@@ -179,6 +195,35 @@ class MotorSink:
                   f"(config motors.buses): never contacted: {' '.join(other_bus)}", flush=True)
         if not self.drive:
             raise SystemExit("[motors] no motor can be driven")
+
+    @staticmethod
+    def _outside(lower, upper, a):
+        """How many deg the angle a is past the limits (0 inside)."""
+        return max(lower - a, a - upper, 0.0)
+
+    def _start_recovery(self, mid, d, a, now):
+        """Send a motor that is past a limit (by <= recover_deg) back to the nearest end of its
+        driven range, slowly. send() then reads it every tick until it is inside again."""
+        tgt = round(min(max(a, d["lower"]), d["top"]), 2)
+        d["lm"].go_abs(tgt, self.recover_dps, wait=False)          # clamped to lower..top
+        d["recover"] = now + abs(tgt - a) / self.recover_dps * 1.5 + 5.0   # deadline
+        d.update(angle=a, est=a, cmd=tgt, spd=float(self.recover_dps), want=tgt, last=None)
+        print(f"[motors] {mid} (CAN {d['m'].id}): angle {a:.2f} past the limits "
+              f"{d['lower']:.2f}..{d['upper']:.2f} -> recovering to {tgt:.2f} at {self.recover_dps} dps",
+              flush=True)
+
+    def _recovering(self, mid, d, now):
+        """One tick of a recovery. True while it is still going on (no normal command then)."""
+        a = d["m"].read_multi_turn_angle()
+        d["angle"], d["checked"], d["est"] = a, now, a
+        if self._outside(d["lower"], d["upper"], a) <= self.GUARD_DEG:
+            d["recover"] = None
+            d.update(want=a, cmd=a, spd=0.0, last=None, t=None)
+            print(f"[motors] {mid} (CAN {d['m'].id}): recovered, at {a:.2f} deg, tracking again", flush=True)
+            return False
+        if now > d["recover"]:
+            self._drop(mid, f"still outside the limits ({a:.2f} deg) after the recovery time")
+        return True
 
     def _mm(self, d, deg):
         return d["mm0"] + (deg - d["lower"]) / d["deg_per_mm"]
@@ -198,6 +243,26 @@ class MotorSink:
         for mid, mm in positions.items():
             d = self.drive.get(mid)
             if d is None:
+                continue
+            try:
+                if d["recover"] is not None:
+                    if self._recovering(mid, d, now):
+                        continue                              # still coming back (or dropped)
+                elif now - d["checked"] >= self.check_s:      # checked even while the motor is still
+                    a = d["m"].read_multi_turn_angle()
+                    d["angle"], d["checked"] = a, now
+                    out = self._outside(d["lower"], d["upper"], a)
+                    if out > self.recover_deg:
+                        self._drop(mid, f"angle {a:.2f} is {out:.0f} deg outside the limits "
+                                        f"(> recover_deg {self.recover_deg:g}: position not trusted)")
+                        continue
+                    if out > self.GUARD_DEG:
+                        self._start_recovery(mid, d, a, now)
+                        continue
+            except (TimeoutError, IOError) as e:
+                d["errors"] += 1
+                if d["errors"] in (1, 10) or d["errors"] % 100 == 0:
+                    print(f"[motors] {mid} (CAN {d['m'].id}): {e} (x{d['errors']})", flush=True)
                 continue
             deg = d["lower"] + (min(max(mm, d["mm0"]), d["mm1"]) - d["mm0"]) * d["deg_per_mm"]
             deg = min(max(deg, d["lower"]), d["top"])
@@ -227,11 +292,6 @@ class MotorSink:
                     cmd = d["lm"].go_abs(cmd, spd, wait=False)
                     d["last"] = (cmd, spd)
                 d["cmd"], d["spd"] = cmd, spd
-                if now - d["checked"] >= self.check_s:
-                    d["angle"], d["checked"] = d["m"].read_multi_turn_angle(), now
-                    if not d["lower"] - self.GUARD_DEG <= d["angle"] <= d["upper"] + self.GUARD_DEG:
-                        self._drop(mid, f"angle {d['angle']:.2f} outside limits")
-                        continue
                 d["errors"] = 0
             except (TimeoutError, IOError) as e:
                 d["errors"] += 1

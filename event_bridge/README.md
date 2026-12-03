@@ -50,7 +50,10 @@ python3 bridge.py --sink both --ui-host 0.0.0.0                 # simulator (all
 sphere with the same id in `layout_target.json` (motor 2 = L2@90 outer ring, motor 26 = L1@90 middle ring).
 
 `--sink motors` uses the `"motors"` block of `config.json` (layout, `max_speed_mm_s` motor speed cap,
-default 100 mm/s = ~900 dps, so the 1000 mm/s full wave gets flattened).
+now 500 mm/s = 4500 dps, so the 1000 mm/s full wave gets flattened). Measured 2026-12-03 on motors 2
+and 26 (1080 deg position moves): 900..2250 dps (up to 250 mm/s) all reached on time, overshoot
+<= 2 deg (motor 2) / <= 4.6 deg (motor 26, 0.5 mm), settled to <= 0.03 deg p-p, no shaking. Above
+250 mm/s is not measured.
 
 **Ring lengths** (`"layer_length_mm"` in config.json): inner L0 **265 mm**, middle L1 **205 mm**, outer
 L2 **85 mm**. Every layout the bridge loads (simulator or file) gets `max_length_mm` = that length, so
@@ -64,8 +67,12 @@ only places whose CAN id is in `motor_limits.json` and whose bus is in `motors.b
 at all (one summary line at start lists them). A bus/id on two places is not driven. Each driven motor
 is a `LimitedMotor(lower_deg, min(upper_deg, lower + ring length))`: every command is clamped to that
 range before it is sent, so an order above the limit goes to the limit only. A motor that has no limits there, does not
-answer, or is outside its limits at start is skipped (logged). One that later goes past a limit is
-stopped and dropped. The bridge starts from the motors' real positions. Smooth tracking (the motors accelerate at 60000 dps/s, so plain
+answer is skipped (logged). A motor past a limit by more than 5 deg (overshoot at high speed, a push),
+at start or later (angle read every `check_s`, also when still), **recovers by itself**: it is sent
+back to the nearest end of its range at `recover_dps` (360), read every tick until it is inside, then
+tracks again. Only if it is more than `recover_deg` (360 deg = 40 mm) outside (multi-turn counter
+jump after a power cycle, wrong limits: position not trusted) or not back in time is it stopped and
+dropped (re-home it with `../motor/init_motor.py --auto`). The bridge starts from the motors' real positions. Smooth tracking (the motors accelerate at 60000 dps/s, so plain
 "go to the target now" commands at 20 Hz made them stop and start every tick = shaking): each command aims
 `lead_s` (0.15 s) ahead at the speed the target actually moves, the target is low-passed (`smooth_s` 0.15 s)
 and changes under `deadband_mm` (1 mm) are not sent while it is still. More smoothing = more lag. On Ctrl+C / SIGTERM every
