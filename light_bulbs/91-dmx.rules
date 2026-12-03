@@ -1,0 +1,6 @@
+# DMX adapter (FTDI FT232R, serial A50285BI) -> /dev/dmx, whatever ttyUSB number it gets.
+# Matched on the serial number: other FTDI 0403:6001 adapters (e.g. the old motor RS485 cable)
+# don't get the alias. A replacement adapter needs its serial here
+# (udevadm info -q property -n /dev/ttyUSBx | grep ID_SERIAL_SHORT).
+# Installed on the target as /etc/udev/rules.d/91-dmx.rules (/etc is a persistent overlay).
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", ATTRS{serial}=="A50285BI", SYMLINK+="dmx", MODE="0660", GROUP="dialout"
