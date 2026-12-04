@@ -68,6 +68,20 @@ Spacing: L0 every 45°, L1 every 22.5°, L2 every 15°.
 {"led_angles": {"90": [0, 0, 255]}}        the LED nearest to an angle (motor angles: 0 = +X, ccw)
 ```
 
+Bulbs: every ball has an RGB light. Which DMX address drives which ball comes from
+`../event_bridge/layout_target.json` (`"dmx"` start address + `"dmx_channels"`, default `rgb`, written
+by mapper.py; re-read when it changes, `--layout` for another file):
+
+```json
+{"bulbs": {"L1@90": [255, 0, 0]}}          by place
+{"bulbs_all": [0, 0, 255]}                 every ball
+{"dmx": {"4": [255, 0, 0]}}                the light at DMX start address 4
+{"dmx_universe": [255, 0, 0, 0, 255, 0]}   channel values from channel 1, like the real adapter: every
+                                           mapped light takes its colour from its own channels (r g b w d x)
+```
+
+The state carries `bulbs` ({place: [r, g, b]}) and `dmx_map` ({place: {dmx, channels}}).
+
 LED strip: the ring of LEDs around the base, from `../led_strip/led_strip.json` (`count`, `zero_index`
 = the LED at 0°, `direction` ccw / cw; `--leds ''` = none). The control page's LED commands are sent
 here too, so the viewer shows what the real strip shows.
@@ -84,6 +98,9 @@ Drag to rotate, right-drag to pan, scroll to zoom; 3D / top / side presets. Hove
 click a sphere or a table row to select it and move it with the slider (this sends to the server).
 "smooth" animates between updates (display only, the state itself jumps). Layers can be hidden.
 The buttons (all up / middle / down, wave demo, reset) send to the server like any other client.
+A ball with its bulb on takes the bulb's colour and glows (off = its layer colour); the tooltip, the
+selected-motor box and the table's "bulb" column show its DMX address. Bulbs panel: all / mapped
+only / off (simulator only, nothing goes to the real DMX lights).
 The LED ring sits on the edge of the base plate; LED 0 is labelled (all numbers with "labels").
 LED strip panel: all / off / chase demo (goes round in LED-number order, to check `zero_index` and
 `direction`); simulator only, nothing reaches the real strip.

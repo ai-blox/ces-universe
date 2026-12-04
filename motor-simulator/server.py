@@ -26,6 +26,17 @@ LED strip (ring around the base, ../led_strip/led_strip.json: count, zero_index,
     {"led_angles": {"90": [255, 0, 0]}}                 the LED nearest to an angle
 The state carries "leds": [[r, g, b] per LED number]; /api/config carries "led_strip" with the
 angle of every LED ("angles_deg").
+Bulbs (one RGB light on every ball). The DMX mapping comes from ../event_bridge/layout_target.json
+(written by mapper.py: "dmx" = start address of the light at a place, "dmx_channels" default "rgb";
+letters r g b w d x as in ../light_bulbs). The file is re-read when it changes.
+    {"bulbs": {"L1@90": [255, 0, 0]}}                   by place (any motor address above)
+    {"bulbs_all": [0, 0, 255]}                          every ball
+    {"dmx": {"4": [255, 0, 0]}}                         the light whose DMX start address is 4
+    {"dmx_universe": [v1, v2, ...]}                     DMX channel values from channel 1 (what the
+                                                        real adapter sends): every mapped light
+                                                        takes its colour from its channels
+The state carries "bulbs": {place: [r, g, b]} (every ball) and "dmx_map": {place: {"dmx",
+"channels"}} (the mapped ones).
 Reply: {"ok", "seq", "applied", "clamped": [ids], "errors": [msgs]}
 """
 import argparse
@@ -39,6 +50,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
 LED_DIR = os.path.join(os.path.dirname(HERE), "led_strip")
+LAYOUT = os.path.join(os.path.dirname(HERE), "event_bridge", "layout_target.json")
+DMX_LETTERS = set("rgbwdx")
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml"}
 
@@ -60,25 +73,76 @@ def load_led_strip(path):
             "angles_deg": angles}
 
 
+def dmx_color(values, channels):
+    """RGB of a light from its DMX channel values (letters r g b w d x, see ../light_bulbs)."""
+    v = {c: 0 for c in "rgbw"}
+    dim = 255
+    for c, x in zip(channels, values):
+        x = max(0, min(255, int(x)))
+        if c in v:
+            v[c] = x
+        elif c == "d":
+            dim = x
+    return [min(255, (v[c] + v["w"]) * dim // 255) for c in "rgb"]
+
+
+class DmxMap:
+    """place -> {"dmx": start address, "channels": letters}, from layout_target.json, re-read when the
+    file changes (the mapper edits it while the simulator runs)."""
+
+    def __init__(self, path, places):
+        self.path, self.places = path, places
+        self.mtime, self.by_place = None, {}
+
+    def get(self):
+        try:
+            mt = os.path.getmtime(self.path)
+        except OSError:
+            mt = None
+        if mt == self.mtime:
+            return self.by_place
+        self.mtime, out = mt, {}
+        try:
+            with open(self.path) as f:
+                motors = json.load(f).get("motors", [])
+        except (OSError, ValueError) as e:
+            print(f"DMX map not read ({self.path}: {e})", flush=True)
+            motors = []
+        for m in motors:
+            if m.get("dmx") is None or m.get("id") not in self.places:
+                continue
+            ch = m.get("dmx_channels") or "rgb"
+            if set(ch) - DMX_LETTERS:
+                continue
+            out[m["id"]] = {"dmx": int(m["dmx"]), "channels": ch}
+        self.by_place = out
+        print(f"DMX map: {len(out)} lights mapped ({self.path})", flush=True)
+        return out
+
+
 class Simulator:
-    def __init__(self, config_path, led_path=None):
+    def __init__(self, config_path, led_path=None, layout_path=LAYOUT):
         with open(config_path) as f:
             self.config = json.load(f)
         self.motors = {m["id"]: m for m in self.config["motors"]}
         self.by_layer_angle = {(m["layer"], round(float(m["angle_deg"]), 3)): m for m in self.config["motors"]}
         self.by_can = {(m["bus"], int(m["can_id"])): m for m in self.config["motors"]}
         self.config["led_strip"] = self.led = load_led_strip(led_path)
+        self.dmx_map = DmxMap(layout_path, set(self.motors))
+        self.dmx_map.get()
         self.cond = threading.Condition()
         self.seq = 0
         self.t = time.time()
         self.positions = {}
         self.leds = []
+        self.bulbs = {}
         self.reset()
 
     def reset(self):
         with self.cond:
             self.positions = {i: float(m.get("current_position_mm", m["min_length_mm"])) for i, m in self.motors.items()}
             self.leds = [[0, 0, 0] for _ in range(self.led["count"] if self.led else 0)]
+            self.bulbs = {i: [0, 0, 0] for i in self.motors}
             self._changed()
 
     def _changed(self):
@@ -88,7 +152,45 @@ class Simulator:
 
     def _snap(self):
         return {"seq": self.seq, "t": self.t, "positions": dict(self.positions),
-                "leds": [list(c) for c in self.leds]}
+                "leds": [list(c) for c in self.leds],
+                "bulbs": {k: list(c) for k, c in self.bulbs.items()}, "dmx_map": self.dmx_map.get()}
+
+    # --- bulbs (one light per ball, DMX mapping from layout_target.json) -------------------------
+    def _bulb_updates(self, body, errors):
+        """[(place, [r, g, b])] from bulbs / bulbs_all / dmx / dmx_universe."""
+        out = []
+
+        def rgb(v):
+            r, g, b = (max(0, min(255, int(x))) for x in v)
+            return [r, g, b]
+        try:
+            if body.get("bulbs_all") is not None:
+                c = rgb(body["bulbs_all"])
+                out += [(p, c) for p in self.motors]
+            for addr, c in (body.get("bulbs") or {}).items():
+                m = self.resolve(addr)
+                if m is None:
+                    errors.append(f"bulbs: unknown place {addr!r}")
+                else:
+                    out.append((m["id"], rgb(c)))
+            dmap = self.dmx_map.get() if ("dmx" in body or "dmx_universe" in body) else {}
+            by_addr = {v["dmx"]: p for p, v in dmap.items()}
+            for addr, c in (body.get("dmx") or {}).items():
+                p = by_addr.get(int(addr))
+                if p is None:
+                    errors.append(f"dmx: no light mapped at address {addr} (layout_target.json)")
+                else:
+                    out.append((p, rgb(c)))
+            uni = body.get("dmx_universe")
+            if uni is not None:
+                uni = list(uni)
+                for p, v in dmap.items():
+                    a, ch = v["dmx"], v["channels"]
+                    vals = uni[a - 1:a - 1 + len(ch)]
+                    out.append((p, dmx_color(vals + [0] * (len(ch) - len(vals)), ch)))
+        except (TypeError, ValueError, AttributeError) as e:
+            errors.append(f"bad bulb data: {e}")
+        return out
 
     def snapshot(self):
         with self.cond:
@@ -194,6 +296,7 @@ class Simulator:
         elif pos is not None:
             errors.append("positions must be an object or a list")
         led_updates = self._led_updates(body, errors)
+        bulb_updates = self._bulb_updates(body, errors)
 
         clamped = []
         with self.cond:
@@ -205,10 +308,12 @@ class Simulator:
                 self.positions[m["id"]] = v
             for i, c in led_updates:
                 self.leds[i] = c
-            if updates or led_updates:
+            for p, c in bulb_updates:
+                self.bulbs[p] = c
+            if updates or led_updates or bulb_updates:
                 self._changed()
             seq = self.seq
-        n = len(updates) + len(led_updates)
+        n = len(updates) + len(led_updates) + len(bulb_updates)
         return {"ok": not errors, "seq": seq, "applied": n, "clamped": clamped, "errors": errors}
 
 
@@ -303,8 +408,10 @@ def main():
     ap.add_argument("--quiet", action="store_true", help="no per-request log")
     ap.add_argument("--leds", default=os.path.join(LED_DIR, "led_strip.json"),
                     help="LED ring config (count, zero_index, direction); '' = no LED strip")
+    ap.add_argument("--layout", default=LAYOUT,
+                    help="layout_target.json with the DMX address of each place's light (mapper.py)")
     args = ap.parse_args()
-    sim = Simulator(args.config, args.leds)
+    sim = Simulator(args.config, args.leds, args.layout)
     srv = ThreadingHTTPServer((args.bind, args.port), make_handler(sim, args.quiet))
     srv.daemon_threads = True
     led = f", LED ring of {sim.led['count']}" if sim.led else ""
