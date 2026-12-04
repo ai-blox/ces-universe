@@ -32,6 +32,15 @@ place, type an id, Enter. This only edits the file, the motors' CAN ids are neve
 drawing to match how you stand at the installation. The bus can be changed per place (a bus that cannot be
 opened is skipped by the bridge).
 
+**Lights** (DMX RGB, see `../light_bulbs`): every place with a motor can get the DMX start address of
+its light, saved as `"dmx": N` in `layout_target.json` (3 channels r g b; `"dmx_channels"` for another
+order, e.g. `"drgb"`). Type an address, **Blink** (L) flashes it white on `/dev/dmx` (`--dmx`; every
+other DMX channel black meanwhile), select the place of the light that blinked, **Assign light**.
+Enter in the address field assigns, selects the next place and proposes the next address (+3).
+The address stays with the place when ids are swapped; addresses that share a channel are refused;
+a light on a place without motor is not saved. `--no-dmx` (or no adapter): edit only, no Blink.
+The bridge does not drive the lights yet.
+
 ### On the target (real motors)
 
 Deployed in `root@192.168.7.137:/home/root/axelera/event_bridge` (host, not the container; next to

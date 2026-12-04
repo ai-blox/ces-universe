@@ -7,6 +7,12 @@ prefilled with an id (the file, else the simulator's default numbering). Click a
 of the motor really there (an id used elsewhere is swapped), Wiggle to check, Save. It writes the layout the bridge uses with --sink motors / both (layout_target.json); the
 old file is backed up next to it first (layout_target.json.bak-YYYYmmdd-HHMMSS).
 
+DMX lights: every place with a motor can also get the DMX start address of the RGB light on it
+("dmx" in layout_target.json, 3 channels r g b; "dmx_channels" for another layout). The address
+belongs to the place: it stays there when ids are swapped. "Blink" flashes that address white
+through the DMX adapter (--dmx, default /dev/dmx, see ../light_bulbs) to check which light it is;
+every other DMX channel is black meanwhile. Overlapping addresses are refused.
+
 Do NOT run it while bridge.py drives the motors (both would command them). Nothing moves except
 on "Wiggle". Wiggle reads the angle first and refuses if the motor has no limits in
 ../motor/motor_limits.json or is outside them; it moves `--jog-mm` (default 10 mm, toward the
@@ -16,6 +22,7 @@ middle of the range), comes back, and always ends with stop. Only addressed fram
     python3 mapper.py --host 0.0.0.0          # reachable from the PC: http://192.168.7.137:8091/
     python3 mapper.py --bus can0 can1         # scan several buses
     python3 mapper.py --no-can                # edit the file only (PC, no motors): type the ids
+    python3 mapper.py --no-dmx                # no DMX adapter: addresses can be typed, no Blink
 
 Standard library only.
 """
@@ -31,7 +38,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 MOTOR_DIR = os.path.join(ROOT, "motor")
+LIGHT_DIR = os.path.join(ROOT, "light_bulbs")
 WEB = os.path.join(HERE, "web")
+DMX_LETTERS = set("rgbwdx")          # see ../light_bulbs/lights.py
 
 GUARD_DEG = 2.0           # refuse / stop if the motor is this far outside its limits
 JOG_MAX_MM = 30.0
@@ -149,10 +158,41 @@ class Motors:
             b.close()
 
 
+class Lights:
+    """DMX adapter for Blink. One lock: one blink at a time. The port is opened per blink."""
+
+    def __init__(self, dev):
+        sys.path.insert(0, LIGHT_DIR)
+        from dmx import DMXPort
+        self.DMXPort, self.dev = DMXPort, dev
+        self.lock = threading.Lock()
+
+    def blink(self, address, channels="rgb", times=3):
+        check_dmx(address, channels)
+        on = [255 if c in "rgbwd" else 0 for c in channels]
+        with self.lock, self.DMXPort(self.dev) as p:
+            for _ in range(times):
+                p.data[:] = bytes(512)
+                p.set(address, on)
+                p.hold(0.4)
+                p.data[:] = bytes(512)
+                p.hold(0.25)
+        return f"DMX {address}..{address + len(channels) - 1} blinked {times}x white"
+
+
+def check_dmx(address, channels):
+    if not channels or set(channels) - DMX_LETTERS:
+        raise ValueError(f"dmx_channels {channels!r}: use the letters r g b w d x")
+    if not 1 <= address <= 513 - len(channels):
+        raise ValueError(f"DMX address {address} ({len(channels)} channels) not in 1..{513 - len(channels)}")
+
+
 def build_layout(slots, assign, layer_len, old):
-    """layout_target.json content: one entry per assigned slot, geometry from the slots file."""
+    """layout_target.json content: one entry per assigned slot, geometry from the slots file.
+    An assign item may carry "dmx" (start address) and "dmx_channels" (default "rgb")."""
     by_id = {s["id"]: s for s in slots}
     seen_slot, seen_motor, motors = set(), set(), []
+    dmx_used = {}                      # channel -> place
     for a in assign:
         s = by_id.get(a["id"])
         if s is None:
@@ -168,15 +208,27 @@ def build_layout(slots, assign, layer_len, old):
         seen_motor.add(key)
         mn = float(s.get("min_length_mm", 0.0))
         L = layer_len.get(str(s["layer"]))
-        motors.append({"id": s["id"], "bus": key[0], "can_id": key[1], "layer": s["layer"],
-                       "angle_deg": s["angle_deg"], "radius_mm": s["radius_mm"], "min_length_mm": mn,
-                       "max_length_mm": mn + float(L) if L is not None else s["max_length_mm"],
-                       "current_position_mm": mn})
+        entry = {"id": s["id"], "bus": key[0], "can_id": key[1], "layer": s["layer"],
+                 "angle_deg": s["angle_deg"], "radius_mm": s["radius_mm"], "min_length_mm": mn,
+                 "max_length_mm": mn + float(L) if L is not None else s["max_length_mm"],
+                 "current_position_mm": mn}
+        if a.get("dmx") is not None:
+            addr, chans = int(a["dmx"]), a.get("dmx_channels") or "rgb"
+            check_dmx(addr, chans)
+            for ch in range(addr, addr + len(chans)):
+                if ch in dmx_used:
+                    raise ValueError(f"DMX channel {ch} used by {dmx_used[ch]} and {s['id']}")
+                dmx_used[ch] = s["id"]
+            entry["dmx"] = addr
+            if chans != "rgb":
+                entry["dmx_channels"] = chans
+        motors.append(entry)
     motors.sort(key=lambda m: (m["layer"], m["angle_deg"]))
     out = {k: v for k, v in old.items() if k != "motors"}
     out.setdefault("units", "mm, degrees")
     out["note"] = ("written by mapper.py. 'id' = the place (simulated sphere L<layer>@<angle>) the motor "
-                   "follows; 'bus'/'can_id' = the real motor.")
+                   "follows; 'bus'/'can_id' = the real motor; 'dmx' = DMX start address of the RGB light "
+                   "at that place ('dmx_channels', default rgb).")
     out["motors"] = motors
     return out
 
@@ -192,6 +244,8 @@ def main():
     ap.add_argument("--bus", nargs="+", default=["can0"], help="CAN buses to scan (default can0)")
     ap.add_argument("--jog-mm", type=float, default=10.0, help=f"wiggle size (max {JOG_MAX_MM:g})")
     ap.add_argument("--no-can", action="store_true", help="no motors: edit the file only")
+    ap.add_argument("--dmx", default="/dev/dmx", help="DMX adapter for Blink (default /dev/dmx)")
+    ap.add_argument("--no-dmx", action="store_true", help="no DMX adapter: no Blink")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8091)
     a = ap.parse_args()
@@ -201,6 +255,12 @@ def main():
     deg_per_mm = 360.0 / (float(cfg.get("motors", {}).get("cm_per_turn", 4.0)) * 10.0)
     slots = load_json(a.slots)["motors"]
     motors = None if a.no_can else Motors(a.limits, deg_per_mm)
+    lights = None
+    if not a.no_dmx:
+        if os.path.exists(a.dmx):
+            lights = Lights(a.dmx)
+        else:
+            print(f"no DMX adapter at {a.dmx}: addresses can be edited, Blink is off", flush=True)
     write_lock = threading.Lock()
 
     def data():
@@ -209,10 +269,12 @@ def main():
         # default = the simulator's numbering (bus / can_id per place), used to prefill free places
         return {"slots": [{k: s[k] for k in ("id", "layer", "angle_deg", "radius_mm")}
                           | {"def_bus": s.get("bus", "can0"), "def_id": s.get("can_id")} for s in slots],
-                "layout": [{"id": m["id"], "bus": m.get("bus", "can0"), "can_id": m["can_id"]}
+                "layout": [{"id": m["id"], "bus": m.get("bus", "can0"), "can_id": m["can_id"],
+                            "dmx": m.get("dmx"), "dmx_channels": m.get("dmx_channels", "rgb")}
                            for m in old.get("motors", [])],
                 "file_exists": os.path.exists(a.layout),
                 "limits": lims, "layer_length_mm": layer_len, "buses": a.bus, "can": motors is not None,
+                "dmx": lights is not None, "dmx_port": a.dmx,
                 "layout_path": os.path.relpath(a.layout, HERE), "jog_mm": a.jog_mm}
 
     def save(assign):
@@ -264,6 +326,12 @@ def main():
                 b = json.loads(self.rfile.read(n) or b"{}")
                 if path == "/api/save":
                     return self._send(200, save(b["assign"]))
+                if path == "/api/blink":
+                    if lights is None:
+                        return self._send(400, {"ok": False, "error": f"no DMX adapter ({a.dmx})"})
+                    msg = lights.blink(int(b["address"]), b.get("channels") or "rgb")
+                    print(msg, flush=True)
+                    return self._send(200, {"ok": True, "msg": msg})
                 if path in ("/api/scan", "/api/wiggle", "/api/stop") and motors is None:
                     return self._send(400, {"ok": False, "error": "started with --no-can"})
                 if path == "/api/scan":

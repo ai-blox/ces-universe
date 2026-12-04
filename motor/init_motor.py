@@ -28,10 +28,17 @@ only stopped when it does not answer for --comm-timeout seconds.
   3. slow speed upward until the torque current exceeds --max-current (or the shaft
      stalls) = it hit something; stop, back off --backoff deg (20), that is the UPPER limit;
      then roll back --rollback deg (360) so the motor does not rest at the top
+  The LOWER limit saved in motor_limits.json is zero + --bottom-margin deg (default 20), so no
+  move is ever sent within that distance of the hand-set bottom.
 --auto --id 2 26 3: several motors. All are switched off, you move ALL of them by hand to
   the bottom and press Enter once; each is zeroed, then they climb ONE AFTER THE OTHER (in
   the given order). A motor that fails is reported (asks whether to go on with the next);
   a summary is printed at the end, exit code 1 if any motor failed.
+--accel / --decel DPS_S: position acceleration / deceleration (0x43, RAM + flash, 100..60000),
+  written to each motor before its --auto climb. Without --auto: written to every --id and exit.
+  --show-accel: print them for every --id and exit. The event bridge brakes at half the motor's
+  deceleration near the ends, so a low decel means slow approaches, a high one (60000) is more
+  than a loaded motor can follow (it overshoots).
 --set-id (alias --new-id): change the ID without the UI (addressed 0x20/0x05, other motors
 untouched, refused if the new ID is already on the bus). Also enables the CAN ID filter
 (broadcast ignore). The new ID is not read back: both changes only take effect after a power
@@ -40,7 +47,9 @@ cycle. The limits entry follows the motor to the new ID.
 Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
         python3 init_motor.py --id 2 --set-id 4
         python3 init_motor.py --port can0 --id 2 --auto [--max-current 0.5] [--speed 150]
-        python3 init_motor.py --id 2 26 3 --auto
+        python3 init_motor.py --id 2 26 3 --auto [--bottom-margin 20] [--accel 20000 --decel 20000]
+        python3 init_motor.py --id 2 3 4 --accel 20000 --decel 20000
+        python3 init_motor.py --id 2 3 4 --show-accel
 """
 import argparse
 import curses
@@ -316,6 +325,46 @@ def auto_setup(motors, a):
     return results
 
 
+def show_accel(m: RMDMotor) -> str:
+    return (f"acc {m.read_acceleration(m.ACC_POS)} / dec {m.read_acceleration(m.DEC_POS)} dps/s")
+
+
+def write_accel(m: RMDMotor, acc=None, dec=None):
+    """Write the position acceleration / deceleration (None = keep), print before -> after."""
+    before = show_accel(m)
+    if acc is not None:
+        m.set_acceleration(m.ACC_POS, acc)
+    if dec is not None:
+        m.set_acceleration(m.DEC_POS, dec)
+    print(f"motor {m.id}: {before} -> {show_accel(m)}")
+
+
+def accel_only(a):
+    """--accel/--decel or --show-accel without --auto: every --id, then exit."""
+    m = RMDMotor(a.port, a.id[0], a.baud)
+    try:
+        on_bus = m.scan_ids(a.id)
+        failed = [i for i in a.id if i not in on_bus]
+        for mid in a.id:
+            if mid in failed:
+                print(f"motor {mid}: does not answer, skipped")
+                continue
+            m.id = mid
+            try:
+                if a.show_accel:
+                    print(f"motor {mid}: {show_accel(m)}")
+                else:
+                    m.stop()                       # hold: no change while it runs a move
+                    write_accel(m, a.accel, a.decel)
+            except (TimeoutError, IOError, ValueError) as e:
+                print(f"motor {mid}: FAILED ({e})")
+                failed.append(mid)
+    finally:
+        m.close()
+    if failed:
+        raise SystemExit(f"failed: {failed}")
+
+
 def zero_motor(m: RMDMotor) -> float:
     """Write the current (hand-set bottom) position as motor zero = LOWER limit."""
     print(f"motor {m.id}: writing current position to ROM as motor zero (0x64) and resetting...")
@@ -330,7 +379,13 @@ def zero_motor(m: RMDMotor) -> float:
 
 def climb(m: RMDMotor, zero: float, a) -> float:
     """Drive up from the zero until it hits something; back off, store and return the upper limit."""
-    limits = {"lower_deg": round(zero, 2)}
+    lower = round(zero + a.bottom_margin, 2)       # never driven closer to the bottom than this
+    limits = {"lower_deg": lower}
+    if a.accel is not None or a.decel is not None:
+        try:
+            write_accel(m, a.accel, a.decel)
+        except (TimeoutError, IOError) as e:
+            raise SetupError(f"acceleration write failed ({e}); nothing moved")
     print(f"moving up at {a.speed} dps until current > {a.max_current} A "
           f"(max travel {a.max_travel} deg, Ctrl+C stops)")
     hit, reason = None, ""
@@ -385,14 +440,16 @@ def climb(m: RMDMotor, zero: float, a) -> float:
     m.move_absolute(upper, max(1, int(a.speed)))
     m.wait_until_still(timeout=5)
     m.safe_stop()
-    if upper <= zero:
-        raise SetupError(f"upper limit {upper:.2f} is not above zero; limits NOT saved")
+    if upper <= lower:
+        raise SetupError(f"upper limit {upper:.2f} is not above the lower limit {lower:.2f} "
+                         f"(zero + {a.bottom_margin:g} deg margin); limits NOT saved")
     m.set_max_positive_angle(upper)
     limits.update(upper_deg=upper, written_at=time.strftime("%Y-%m-%d %H:%M:%S"))
     save_motor_limits(m.id, limits)
-    print(f"motor {m.id} limits: lower {zero:.2f}, upper {upper:.2f} deg (range {upper - zero:.2f}) "
+    print(f"motor {m.id} limits: lower {lower:.2f} (zero + {a.bottom_margin:g}), upper {upper:.2f} deg "
+          f"(range {upper - lower:.2f}) "
           f"-> motor flash + {os.path.basename(LIMITS_FILE)}")
-    rest = round(max(zero, upper - a.rollback), 2)      # inside [zero, upper] by construction
+    rest = round(max(lower, upper - a.rollback), 2)     # inside [lower, upper] by construction
     if rest < upper:
         print(f"motor {m.id}: rolling back {upper - rest:.2f} deg to {rest:.2f} deg "
               f"(not resting at the top)")
@@ -494,6 +551,11 @@ def main():
                          "so the motor does not rest at the top (default 360; 0 = stay at the top)")
     ap.add_argument("--backoff", type=float, default=20.0,
                     help="--auto: deg to back off from the hit point = upper limit (default 20)")
+    ap.add_argument("--bottom-margin", type=float, default=20.0,
+                    help="--auto: lower limit = zero + this many deg (default 20)")
+    ap.add_argument("--accel", type=float, help="position acceleration to write, dps/s (100..60000)")
+    ap.add_argument("--decel", type=float, help="position deceleration to write, dps/s (100..60000)")
+    ap.add_argument("--show-accel", action="store_true", help="print acceleration/deceleration of every --id")
     ap.add_argument("--comm-timeout", type=float, default=0.5,
                     help="--auto: stop if the motor doesn't answer for this many s (default 0.5)")
     ap.add_argument("--no-can-filter", action="store_true",
@@ -504,6 +566,16 @@ def main():
     LIMITS_FILE = a.limits
     if a.new_id is not None and a.id is None:
         ap.error("--set-id needs --id (the motor's current ID)")
+    for k in ("accel", "decel"):
+        v = getattr(a, k)
+        if v is not None and not 100 <= v <= 60000:
+            ap.error(f"--{k} must be 100..60000 dps/s")
+    if a.bottom_margin < 0:
+        ap.error("--bottom-margin must be >= 0")
+    if (a.show_accel or a.accel is not None or a.decel is not None) and not a.auto:
+        if not a.id:
+            ap.error("--accel/--decel/--show-accel need --id")
+        return accel_only(a)
     if a.id and len(a.id) > 1:
         if not a.auto:
             ap.error("several --id values only work with --auto")

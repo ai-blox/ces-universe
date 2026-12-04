@@ -20,6 +20,9 @@ Prints one JSON line per frame on stdout and serves a browser viewer on port 808
 | `tools/debug/` | on-device scripts that dump hand/face crops and hand-hit statistics |
 | `tools/dev/` | latency client, headless-Chrome viewer check, benchmarks, NPU tests |
 | `motor/` | RMD-L-4015 motor over CAN (setup, limits, tuning, hand control): see `motor/README.md` |
+| `control/` | **main page** (http://192.168.7.137:8070/): services (AI, simulator, bridge, mapper), health check, init, manual drive: see `control/README.md` |
+| `event_bridge/` | AI events -> effects -> motors, debug page, mapper (motors + DMX lights) |
+| `light_bulbs/` | DMX RGB lights (`/dev/dmx`): list, set colour, find |
 
 ## Deploy to the device
 

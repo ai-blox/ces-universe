@@ -39,6 +39,7 @@ Usage:  python3 limited_motor.py [--port can0] [--id 2] [--limits FILE]
                                  [--cm-per-turn 4] [--speed 4] [--full-speed CM_S] [--accel CM_S2] [--poll-verify]
 """
 import argparse
+import math
 import sys
 import time
 
@@ -95,6 +96,9 @@ class LimitedMotor:
         polling). The motor runs the move by itself and a new target replaces the old
         one mid-move. Safety is then only the clamp to [lower, upper]: no guard/runaway
         watch and no timing printout."""
+        if not (math.isfinite(target) and math.isfinite(self.lower) and math.isfinite(self.upper)
+                and self.lower <= self.upper):
+            raise ValueError(f"refused: target {target} / limits {self.lower}..{self.upper}")
         clamped = min(max(target, self.lower), self.upper)
         if clamped != target:
             print(f"  clamped to limit: {self.cm(target - self.lower):.3f} -> "

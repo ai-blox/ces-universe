@@ -1,0 +1,5 @@
+# AIBLOX LED strip (USB 303a:a1b2, custom firmware, USB CDC serial) -> /dev/led_strip,
+# whatever ttyACM number it gets. ID_MM_DEVICE_IGNORE: ModemManager (desktop PCs) must not
+# probe it with AT commands.
+# Installed on the target as /etc/udev/rules.d/92-led-strip.rules (/etc is a persistent overlay).
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="a1b2", SYMLINK+="led_strip", MODE="0660", GROUP="dialout", ENV{ID_MM_DEVICE_IGNORE}="1"

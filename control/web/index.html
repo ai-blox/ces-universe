@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Installation control</title>
+<style>
+ :root{--bg:#0e1116;--panel:#161b22;--line:#2a313c;--fg:#d8dee9;--dim:#8b95a5;--acc:#5ec8f2;--ok:#5fd38d;--warn:#f2b45e;--bad:#f2695e}
+ *{box-sizing:border-box}
+ body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.45 system-ui,sans-serif}
+ header{display:flex;gap:14px;align-items:center;flex-wrap:wrap;padding:9px 16px;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+ header b{font-size:16px} .dim{color:var(--dim)}
+ nav a{color:var(--acc);margin-right:12px;text-decoration:none} nav a:hover{text-decoration:underline}
+ main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;padding:14px;max-width:1500px}
+ @media (max-width:1100px){main{grid-template-columns:1fr}}
+ section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+ section.wide{grid-column:1/-1}
+ h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--dim);margin:0 0 10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+ h2 .sp{flex:1}
+ button{background:#222a35;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:4px 10px;font:inherit;cursor:pointer}
+ button:hover:not(:disabled){border-color:var(--acc)} button:disabled{opacity:.4;cursor:default}
+ button.pri{background:#1d4d33;border-color:#2f7a52} button.stop{background:#4d1d1d;border-color:#7a2f2f}
+ button.big{font-size:15px;padding:6px 16px}
+ input,select{background:#0e1116;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:3px 6px;font:inherit}
+ input[type=number]{width:72px}
+ table{border-collapse:collapse;width:100%} td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+ th{color:var(--dim);font-weight:normal;font-size:12px}
+ .st{display:inline-block;min-width:78px;padding:1px 8px;border-radius:10px;font-size:12px;text-align:center;background:#2a313c}
+ .st.on{background:#1d4d33;color:#9ff0c0} .st.off{background:#2a313c;color:var(--dim)} .st.mid{background:#5a4210;color:#ffd894}
+ a.open{color:var(--acc)} a.open.disabled{color:var(--dim);pointer-events:none}
+ pre{background:#0a0d12;border:1px solid var(--line);border-radius:6px;padding:8px;margin:8px 0 0;max-height:360px;overflow:auto;font:12px/1.35 ui-monospace,monospace;white-space:pre-wrap}
+ pre .ok{color:var(--ok)} pre .warn{color:var(--warn)} pre .bad{color:var(--bad)}
+ #msg{font:12px ui-monospace,monospace;white-space:pre-wrap;min-height:1.3em}
+ #msg.err{color:var(--bad)} #msg.ok{color:var(--ok)}
+ .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+ .note{color:var(--dim);font-size:12px;margin:6px 0 0}
+ .busy{color:var(--warn);font-size:12px}
+ .chk{display:inline-flex;align-items:center;gap:4px;margin:2px 10px 2px 0;font:13px ui-monospace,monospace}
+</style></head><body>
+<header>
+ <b>Installation control</b>
+ <nav id="links"></nav>
+ <span style="flex:1"></span>
+ <span class="busy" id="canbusy"></span>
+</header>
+<main>
+ <section class="wide">
+  <h2>Services</h2>
+  <table id="svc"></table>
+  <pre id="svclog" style="display:none"></pre>
+  <p class="note">Typical start: AI → Simulator (optional) → Bridge (sink <i>motors</i> = real motors, <i>both</i> = real + simulator).
+   Stop the bridge before Health / Init / All to bottom / Mapper. Stopping the bridge stops its motors (they hold).</p>
+ </section>
+
+ <section>
+  <h2>Health check <span class="sp"></span>
+   <label class="dim">loss check <input type="number" id="hn" value="100" min="0" max="2000"> reads/motor</label>
+   <button id="health" class="pri">Run health check</button>
+   <button id="lowest" title="health.py --action lowest: all motors to their lower limit, together">All to bottom</button></h2>
+  <div class="dim">Read-only: bus, every motor that answers (model, temperature, voltage, errors), position vs
+   limits, lost CAN replies. Nothing moves.</div>
+  <div id="hsum" style="margin-top:6px"></div>
+ </section>
+
+ <section>
+  <h2>Init motors (limits) <span class="sp"></span><button id="initbtn" class="pri">Start init</button></h2>
+  <div class="row" id="initids"></div>
+  <div class="row" style="margin-top:6px">
+   <button id="selall">all</button><button id="selnone">none</button>
+   <label class="dim">speed <input type="number" id="ispeed" value="150"> dps</label>
+   <label class="dim">hit at <input type="number" id="icur" value="0.5" step="0.1"> A</label>
+   <label class="dim">top margin <input type="number" id="iback" value="20"> °</label>
+   <label class="dim">roll back <input type="number" id="iroll" value="360"> °</label>
+   <label class="dim">bottom margin <input type="number" id="imargin" value="20" min="0"> °</label>
+  </div>
+  <div class="row" style="margin-top:6px">
+   <label class="dim">acceleration <input type="number" id="iacc" value="20000" min="100" max="60000" step="1000"> dps/s</label>
+   <label class="dim">deceleration <input type="number" id="idec" value="20000" min="100" max="60000" step="1000"> dps/s</label>
+   <label class="dim"><input type="checkbox" id="iaccinit" checked> write during init</label>
+   <button id="accread">Read</button><button id="accwrite" class="pri">Write to selected</button>
+  </div>
+  <p class="note">All selected motors are switched off: move them ALL by hand to the bottom, then press <b>Enter</b> below.
+   Each is zeroed, then they climb one after the other until they hit the top (current or stall), set the upper limit
+   <i>top margin</i> below it and roll back. The lower limit is <i>bottom margin</i> above the bottom: nothing is ever sent below it. If one fails you are asked to go on (<b>Enter</b>) or stop (<b>q</b>).
+   Ids = motor_limits.json; a new motor (run the health check to see which ids answer): <input type="number" id="iadd" min="1" max="32" style="width:56px"> <button id="iaddb">+</button></p>
+ </section>
+
+ <section class="wide">
+  <h2>Console <span id="jobname" class="dim"></span><span class="sp"></span>
+   <button id="jenter" class="pri big" title="sends Enter to the running script">Enter ⏎</button>
+   <button id="jq" title="sends q + Enter">q (stop here)</button>
+   <button id="jint" class="stop" title="Ctrl+C: the script stops the motors">Ctrl+C</button>
+   <button id="jclear">clear</button></h2>
+  <pre id="console" style="max-height:420px;min-height:80px"></pre>
+ </section>
+
+ <section class="wide">
+  <h2>LED strip <span class="dim" id="ledst"></span><span class="sp"></span>
+   <button id="ledon" class="pri">All on</button><button id="ledoff">All off</button></h2>
+  <div class="row">
+   <label class="dim">from <input type="number" id="ledstart" value="0" min="0"></label>
+   <label class="dim">to (excl.) <input type="number" id="ledstop" value="10" min="1"></label>
+   <label class="dim">colour <input type="color" id="ledcol" value="#ffffff"></label>
+   <button id="ledset" class="pri">Set</button>
+   <span class="dim" id="ledlast"></span>
+  </div>
+  <p class="note">USB 303a:a1b2 at /dev/led_strip (udev rule led_strip/92-led-strip.rules). Command sent: <i>start stop r g b</i>
+   (start inclusive, stop exclusive). "All" needs the LED count in led_strip/led_strip.json. Animations: later.</p>
+ </section>
+
+ <section class="wide"><h2>Status</h2><div id="msg"></div></section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const host=location.hostname;
+let S=null, M=[], since=0, logOpen=null, sink="motors", svcSig="";
+const esc=s=>String(s).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+function msg(t,cls=""){const e=$("msg");e.textContent=t;e.className=cls;}
+async function api(path,body){
+  const r=await fetch(path,body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({ok:false,error:"bad reply"}));
+  if(!r.ok||j.ok===false) throw new Error(j.error||("HTTP "+r.status));
+  return j;
+}
+async function act(p,b,okmsg){try{const r=await api(p,b);msg(r.msg||okmsg||"ok","ok");poll();return r;}catch(e){msg(e.message,"err");}}
+
+// ---------- services ----------
+function renderSvc(){
+  const sv=S.services, me=S.meta;
+  let h="<tr><th>service</th><th>state</th><th></th><th>page</th><th></th></tr>";
+  for(const [k,s] of Object.entries(sv)){
+    const m=me[k], cls=s.running?"on":(/ing$/.test(s.state)?"mid":"off");
+    const opt=k==="bridge"?`<select id="sink">${S.sinks.map(x=>`<option${x===sink?" selected":""}>${x}</option>`).join("")}</select> `:"";
+    h+=`<tr><td><b>${m.title}</b><div class="dim">${esc(m.help)}</div></td>
+        <td><span class="st ${cls}">${esc(s.state)}</span>${s.external?' <span class="dim" title="started outside this page">(by hand)</span>':""}
+            ${s.pids&&s.pids.length?`<div class="dim">PID ${s.pids.join(" ")}</div>`:""}</td>
+        <td class="row">${opt}<button class="pri" data-start="${k}" ${s.running?"disabled":""}>Start</button>
+            <button class="stop" data-stop="${k}" ${s.running?"":"disabled"}>Stop</button>
+            <button data-log="${k}">log</button></td>
+        <td><a class="open${s.running?"":" disabled"}" target="_blank" href="http://${host}:${m.port}/">:${m.port} ↗</a></td>
+        <td class="dim" style="font-size:11px">${k==="bridge"&&s.cmd?esc(s.cmd.split("bridge.py")[1]||""):""}</td></tr>`;
+  }
+  // rebuild only when something changed: rebuilding every second closed the open sink list
+  if(h!==svcSig&&document.activeElement!==$("sink")){svcSig=h;$("svc").innerHTML=h;}
+  $("links").innerHTML=Object.entries(me).map(([k,m])=>
+    `<a href="http://${host}:${m.port}/" target="_blank" style="${sv[k].running?"":"opacity:.4"}">${m.title.split(" (")[0]}</a>`).join("");
+}
+$("svc").addEventListener("change",e=>{if(e.target.id==="sink"){sink=e.target.value;svcSig="";}});
+$("svc").addEventListener("click",async e=>{
+  const b=e.target.closest("button"); if(!b) return;
+  if(b.dataset.start){const k=b.dataset.start;msg(`starting ${k}…`);
+    await act("/api/service/start",{name:k,sink:k==="bridge"?sink:undefined});}
+  else if(b.dataset.stop){const k=b.dataset.stop;
+    if(k==="ai"&&!confirm("Stop the AI (camera stream)?")) return;
+    msg(`stopping ${k}…`);await act("/api/service/stop",{name:k});}
+  else if(b.dataset.log){const k=b.dataset.log;
+    if(logOpen===k){logOpen=null;$("svclog").style.display="none";return;}
+    logOpen=k;showLog();}
+});
+async function showLog(){
+  if(!logOpen) return;
+  try{const r=await api("/api/log?name="+logOpen);const p=$("svclog");
+      const atEnd=p.scrollTop+p.clientHeight>=p.scrollHeight-5;
+      p.style.display="block";p.textContent=`── ${logOpen} log ──\n`+r.log;if(atEnd)p.scrollTop=p.scrollHeight;}
+  catch(e){msg(e.message,"err");}
+}
+
+// ---------- console (jobs) ----------
+let raw="";
+function renderConsole(){
+  // \r = carriage return (progress lines): keep only the last part of each line
+  const lines=raw.split("\n").map(l=>{const p=l.split("\r");return p[p.length-1]||p[p.length-2]||"";});
+  const html=lines.map(l=>{const t=esc(l);
+    if(/\[ OK \]|^\s*motor \d+: ok|HEALTH: OK|limits: lower/.test(l)) return `<span class="ok">${t}</span>`;
+    if(/\[WARN\]|WARNING|FAILED|problem|Traceback|Error|refused|not confirmed/i.test(l)) return `<span class="bad">${t}</span>`;
+    if(/press Enter|Continue with|\[Enter/i.test(l)) return `<span class="warn">${t}</span>`;
+    return t;}).join("\n");
+  const p=$("console"), atEnd=p.scrollTop+p.clientHeight>=p.scrollHeight-5;
+  p.innerHTML=html; if(atEnd) p.scrollTop=p.scrollHeight;
+}
+function renderJob(j){
+  if(j.reset){raw="";}
+  if(j.out){raw+=j.out;renderConsole();}
+  since=j.len;
+  $("jobname").textContent=j.name?`${j.name} — ${j.running?"running":"finished (exit "+j.exit+")"}`:"";
+  for(const b of ["jenter","jq","jint"]) $(b).disabled=!j.running;
+  if(j.name==="health"&&!j.running){
+    const m=raw.match(/HEALTH: .*/g); $("hsum").innerHTML=m?`<b class="${/OK/.test(m[m.length-1])?"":"dim"}" style="color:${/OK/.test(m[m.length-1])?"var(--ok)":"var(--bad)"}">${esc(m[m.length-1])}</b> (details in the console)`:"";
+  }
+}
+$("jenter").onclick=()=>act("/api/job/input",{text:"\n"},"Enter sent");
+$("jq").onclick=()=>act("/api/job/input",{text:"q\n"},"q sent");
+$("jint").onclick=()=>act("/api/job/interrupt",{},"Ctrl+C sent");
+$("jclear").onclick=()=>{raw="";renderConsole();};
+$("health").onclick=()=>{raw="";renderConsole();$("hsum").textContent="running…";act("/api/health",{n:+$("hn").value});};
+
+// ---------- init ----------
+let initIds=new Set(), initSel=new Set();
+function renderInit(){
+  $("initids").innerHTML=[...initIds].sort((a,b)=>a-b).map(i=>{const m=M.find(x=>x.id===i);
+    return `<label class="chk" title="${m?(m.place||"no place")+" · range "+m.range_mm+" mm · init "+(m.written_at||"?"):"not in motor_limits.json yet"}">`+
+      `<input type="checkbox" data-id="${i}" ${initSel.has(i)?"checked":""}>${i}${m&&m.place?` <span class="dim">${m.place}</span>`:""}</label>`;}).join("")||'<span class="dim">no motors known: add an id</span>';
+}
+$("initids").addEventListener("change",e=>{const i=+e.target.dataset.id;e.target.checked?initSel.add(i):initSel.delete(i);});
+$("selall").onclick=()=>{initSel=new Set(initIds);renderInit();};
+$("selnone").onclick=()=>{initSel=new Set();renderInit();};
+$("iaddb").onclick=()=>{const i=+$("iadd").value;if(i>=1&&i<=32){initIds.add(i);initSel.add(i);renderInit();}};
+$("initbtn").onclick=()=>{
+  const ids=[...initSel].sort((a,b)=>a-b);
+  if(!ids.length){msg("select the motors to init","err");return;}
+  if(!confirm(`Init motors ${ids.join(", ")}?\nThey are switched off (free), you move them all to the bottom, then they climb one by one to their top.`)) return;
+  raw="";renderConsole();
+  act("/api/init",{ids,speed:$("ispeed").value,max_current:$("icur").value,backoff:$("iback").value,rollback:$("iroll").value,
+    bottom_margin:$("imargin").value,set_accel:$("iaccinit").checked,accel:$("iacc").value,decel:$("idec").value});
+};
+function accJob(write){
+  const ids=[...initSel].sort((a,b)=>a-b);
+  if(!ids.length){msg("select the motors","err");return;}
+  if(write&&!confirm(`Write acceleration ${$("iacc").value} / deceleration ${$("idec").value} dps/s to motors ${ids.join(", ")} (flash)?`)) return;
+  raw="";renderConsole();
+  act("/api/accel",{ids,write,accel:$("iacc").value,decel:$("idec").value});
+}
+$("accread").onclick=()=>accJob(false);
+$("accwrite").onclick=()=>accJob(true);
+
+$("lowest").onclick=()=>{if(!confirm("All motors to their lower limit (5 cm/s)?")) return; raw="";renderConsole();act("/api/lowest",{speed:5});};
+
+// ---------- LED strip ----------
+$("ledset").onclick=()=>act("/api/led",{start:+$("ledstart").value,stop:+$("ledstop").value,color:$("ledcol").value});
+$("ledon").onclick=()=>act("/api/led",{all:true,color:$("ledcol").value});
+$("ledoff").onclick=()=>act("/api/led",{all:true,color:"off"});
+function renderLed(l){
+  if(!l) return;
+  $("ledst").textContent=l.present?`(${l.port}${l.count?", "+l.count+" LEDs":", count unknown"})`:`(${l.port} not found)`;
+  $("ledst").style.color=l.present?"":"var(--bad)";
+  $("ledlast").textContent=l.last?"last: "+l.last:"";
+  $("ledon").disabled=$("ledoff").disabled=!l.present||!l.count;
+  $("ledset").disabled=!l.present;
+}
+
+// ---------- polling ----------
+let motorsSig="";
+async function loadMotors(){
+  const r=await api("/api/motors"), sig=JSON.stringify([r.motors,r.layout_ids]);
+  if(sig===motorsSig) return;                       // unchanged: keep sliders / typed values
+  motorsSig=sig; M=r.motors;
+  for(const m of M) initIds.add(m.id);
+  renderInit();
+}
+async function poll(){
+  try{
+    S=await api("/api/status?since="+since);
+    renderSvc(); renderJob(S.job); renderLed(S.led);
+    $("canbusy").textContent=S.can_busy?"CAN busy: "+S.can_busy:"";
+    const busy=!!S.can_busy;
+    for(const id of ["health","initbtn","lowest","accread","accwrite"]) $(id).disabled=busy;
+  }catch(e){$("canbusy").textContent="control server not reachable";}
+}
+let tick=0;
+setInterval(async()=>{
+  tick++; await poll();
+  if(logOpen&&tick%2===0) showLog();
+  if(tick%15===0) await loadMotors().catch(()=>{});
+},1000);
+loadMotors().then(poll).catch(e=>msg("load: "+e.message,"err"));
+</script>
+</body></html>

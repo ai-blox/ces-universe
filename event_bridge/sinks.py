@@ -93,7 +93,16 @@ class MotorSink:
       normal tracking resumes (same at start). Further out than recover_deg (multi-turn counter
       jump, wrong limits) the position can't be trusted: the motor is stopped and dropped, as is
       one that is not back inside after the time the recovery should take + 5 s.
-      close() stops every motor (safe_stop)."""
+      close() stops every motor (safe_stop).
+    - Clamping the TARGET is not enough: the motor follows its own speed profile and, when a new
+      target arrives while it runs fast, it can only brake at its position deceleration (DEC_POS,
+      read at start: 5000 dps/s on some motors, and a loaded motor can't really follow 60000).
+      At 4500 dps that is 170..2000 deg of braking: far more than the bottom margin, so it ran
+      past the lower limit. So the commanded speed is capped at sqrt(2 x brake x distance left to
+      the end it is heading for), brake = min(config brake_dps_s (default 8000), DEC_POS / 2):
+      the motor can always stop before the limit, it slows down near both ends.
+      Every angle read (check_s) also resets the estimated position to the measured one.
+    - Non-finite targets (NaN / inf from an effect) are ignored."""
 
     GUARD_DEG = 5.0
 
@@ -118,6 +127,7 @@ class MotorSink:
         self.deadband_mm = float(s.get("deadband_mm", 1.0))
         self.recover_deg = float(s.get("recover_deg", 360.0))
         self.recover_dps = int(s.get("recover_dps", 360))
+        self.brake_dps_s = float(s.get("brake_dps_s", 8000))
         deg_per_mm = 360.0 / (cm_per_turn * 10.0)
         self.buses = {}
         self.drive = {}          # layout id -> dict(lm, m, lower, upper, top, mm0, mm1, dps, last, errors)
@@ -158,6 +168,13 @@ class MotorSink:
                       f"{lower:.2f}..{upper:.2f} (> recover_deg {self.recover_deg:g}) -> not driven "
                       f"(re-home it)", flush=True)
                 continue
+            try:
+                dec = float(mot.read_acceleration(RMDMotor.DEC_POS))
+            except (TimeoutError, IOError) as e:
+                print(f"[motors] {m['id']} (CAN {cid}): cannot read its deceleration ({e}) -> not driven",
+                      flush=True)
+                continue
+            brake = max(100.0, min(self.brake_dps_s, dec / 2.0))
             mm0, mm1 = float(m["min_length_mm"]), float(m["max_length_mm"])
             if lower + (mm1 - mm0) * deg_per_mm > upper:
                 cap = mm0 + (upper - lower) / deg_per_mm
@@ -175,7 +192,7 @@ class MotorSink:
                      dps=max(1, min(65535, round(self.max_speed_mm_s * deg_per_mm))),
                      last=None, errors=0, angle=a, checked=time.time(),
                      want=a, est=a, cmd=a, spd=0.0, t=None, db=self.deadband_mm * deg_per_mm,
-                     recover=None)
+                     recover=None, brake=brake)
             self.drive[m["id"]] = d
             if out > self.GUARD_DEG:
                 try:
@@ -186,7 +203,8 @@ class MotorSink:
             print(f"[motors] {m['id']} = CAN {bus}/{cid}: 0..{mm1 - mm0:.0f} mm = {lower:.2f}..{top:.2f} deg "
                   f"(limits {lower:.2f}..{upper:.2f}), "
                   f"now {a:.2f} deg "
-                  f"({self._mm(d, a):.0f} mm), max {d['dps']} dps", flush=True)
+                  f"({self._mm(d, a):.0f} mm), max {d['dps']} dps, brakes at {brake:.0f} dps/s "
+                  f"(motor dec {dec:.0f})", flush=True)
         if no_lim:
             print(f"[motors] {len(no_lim)} places with an id not in {limits_path}: never contacted "
                   f"(no CAN frame): {' '.join(no_lim)}", flush=True)
@@ -242,7 +260,7 @@ class MotorSink:
         now = time.time()
         for mid, mm in positions.items():
             d = self.drive.get(mid)
-            if d is None:
+            if d is None or not math.isfinite(mm):
                 continue
             try:
                 if d["recover"] is not None:
@@ -250,7 +268,7 @@ class MotorSink:
                         continue                              # still coming back (or dropped)
                 elif now - d["checked"] >= self.check_s:      # checked even while the motor is still
                     a = d["m"].read_multi_turn_angle()
-                    d["angle"], d["checked"] = a, now
+                    d["angle"], d["checked"], d["est"] = a, now, a
                     out = self._outside(d["lower"], d["upper"], a)
                     if out > self.recover_deg:
                         self._drop(mid, f"angle {a:.2f} is {out:.0f} deg outside the limits "
@@ -285,6 +303,9 @@ class MotorSink:
                 continue                                              # (almost) still and close: no tiny moves
             cmd = round(min(max(deg + v * self.lead_s, d["lower"]), d["top"]), 2)
             spd = abs(v + err / self.lead_s)       # behind -> faster, ahead -> slower (signed!)
+            # never faster than what lets the motor stop before the end it is heading for
+            left = (d["est"] - d["lower"]) if cmd < d["est"] else (d["top"] - d["est"])
+            spd = min(spd, math.sqrt(2.0 * d["brake"] * max(left, 0.0)))
             spd = int(min(max(spd, self.min_dps), d["dps"]))
             try:
                 if (cmd, spd) != d["last"]:

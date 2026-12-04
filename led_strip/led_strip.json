@@ -1,0 +1,4 @@
+{
+  "port": "/dev/led_strip",
+  "count": null
+}

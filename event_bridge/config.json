@@ -3,7 +3,7 @@
   "sink": {"type": "simulator", "url": "http://127.0.0.1:8000"},
   "layout": null,
   "layer_length_mm": {"0": 265, "1": 205, "2": 85},
-  "motors": {"layout": "layout_target.json", "max_speed_mm_s": 500, "cm_per_turn": 4.0, "buses": ["can0"], "check_s": 1.0, "timeout_s": 0.02,
+  "motors": {"layout": "layout_target.json", "max_speed_mm_s": 500, "cm_per_turn": 4.0, "buses": ["can0"], "check_s": 0.25, "brake_dps_s": 8000, "timeout_s": 0.02,
              "lead_s": 0.15, "min_dps": 5, "smooth_s": 0.08, "deadband_mm": 2.0},
   "rate_hz": 30,
   "max_speed_mm_s": 250,
