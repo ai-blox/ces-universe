@@ -1,4 +1,8 @@
 {
   "port": "/dev/led_strip",
-  "count": null
+  "count": 24,
+  "zero_index": 0,
+  "direction": "ccw",
+  "radius_mm": 520,
+  "_help": "Ring around the base. zero_index = LED number at 0 deg (+X, same angles as the motors: L0@0 ...). direction = way the LED numbers go seen from above: ccw (counter-clockwise, like the motor angles) or cw. radius_mm: only for the simulator drawing."
 }

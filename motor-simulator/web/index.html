@@ -67,6 +67,13 @@
    <button id="wave">Wave demo</button><button id="reset">Reset</button>
   </div>
  </div>
+ <div id="ledbox" style="display:none">
+  <h2>LED strip <span id="ledinfo" style="text-transform:none;letter-spacing:0"></span></h2>
+  <div class="row">
+   <input id="ledcol" type="color" value="#ffffff"><button id="ledAll">All</button><button id="ledOff">Off</button>
+   <button id="ledChase">Chase demo</button>
+  </div>
+ </div>
  <div style="display:flex;flex-direction:column;flex:1;min-height:0">
   <h2>All motors</h2>
   <div id="tablewrap"><table><thead><tr><th>id</th><th>bus:id</th><th class="n">mm</th><th>range</th></tr></thead><tbody id="tbody"></tbody></table></div>
@@ -163,6 +170,32 @@ for (const m of motors) {
 }
 const byId = Object.fromEntries(items.map(it => [it.m.id, it]));
 
+// LED strip: ring around the base (../led_strip/led_strip.json), one box per LED, lit = its colour
+const ledRing = cfg.led_strip, leds = [];
+if (ledRing) {
+  const r = ledRing.radius_mm, n = ledRing.count, w = 2 * Math.PI * r / n * 0.6;
+  const geo = new THREE.BoxGeometry(14, 10, w);
+  ledRing.angles_deg.forEach((deg, i) => {
+    const a = deg * Math.PI / 180;
+    const mat = new THREE.MeshStandardMaterial({color: 0x20252d, emissive: 0x000000, roughness: .5});
+    const box = new THREE.Mesh(geo, mat);
+    box.position.set(r * Math.cos(a), -5, -r * Math.sin(a)); box.rotation.y = a;
+    scene.add(box);
+    const label = textSprite(String(i), i === 0 ? "#5ec8f2" : "#8b95a5", 24);
+    label.position.set((r + 28) * Math.cos(a), -5, -(r + 28) * Math.sin(a)); label.visible = i === 0;
+    scene.add(label);
+    leds.push({box, mat, label, deg, rgb: [0, 0, 0]});
+  });
+}
+function showLeds(cols) {
+  cols.forEach((c, i) => {
+    const L = leds[i]; if (!L) return;
+    L.rgb = c; const on = c[0] || c[1] || c[2];
+    const col = new THREE.Color(c[0] / 255, c[1] / 255, c[2] / 255);
+    L.mat.color.set(on ? col : new THREE.Color(0x20252d)); L.mat.emissive.set(on ? col : new THREE.Color(0));
+  });
+}
+
 function place(it) {
   const p = it.shown;
   it.cable.scale.y = Math.max(p, 0.01);
@@ -192,7 +225,8 @@ for (const L of cfg.layers) {
   lab.querySelector("input").onchange = e => { layerGroups[L.layer].visible = e.target.checked; };
   $("layerToggles").append(lab);
 }
-$("labels").onchange = e => items.forEach(it => it.label.visible = e.target.checked);
+$("labels").onchange = e => { items.forEach(it => it.label.visible = e.target.checked);
+  leds.forEach((L, i) => L.label.visible = e.target.checked || i === 0); };
 
 // ---------- table ----------
 const rows = {};
@@ -287,6 +321,25 @@ $("wave").onclick = () => {
   }, 50);
 };
 
+// LED strip panel (simulator only: these do not reach the real strip)
+if (ledRing) {
+  $("ledbox").style.display = "";
+  $("ledinfo").textContent = `(${ledRing.count} LEDs, LED ${ledRing.zero_index} at 0°, ${ledRing.direction})`;
+  const hex = () => { const v = $("ledcol").value; return [1, 3, 5].map(i => parseInt(v.slice(i, i + 2), 16)); };
+  let chase = null;
+  const stopChase = () => { if (chase) { clearInterval(chase); chase = null; $("ledChase").classList.remove("active"); } };
+  $("ledAll").onclick = () => { stopChase(); send({led_ranges: [[0, ledRing.count, ...hex()]]}); };
+  $("ledOff").onclick = () => { stopChase(); send({led_ranges: [[0, ledRing.count, 0, 0, 0]]}); };
+  $("ledChase").onclick = () => {
+    if (chase) { stopChase(); return; }
+    $("ledChase").classList.add("active");
+    let i = 0;
+    chase = setInterval(() => {      // goes round in LED-number order: shows zero_index + direction
+      send({led_ranges: [[0, ledRing.count, 0, 0, 0], [i, i + 1, ...hex()]]}); i = (i + 1) % ledRing.count;
+    }, 120);
+  };
+}
+
 let lastT = 0, tableDirty = true;
 function connect() {
   const es = new EventSource("/api/events");
@@ -295,6 +348,7 @@ function connect() {
   es.onmessage = ev => {
     const s = JSON.parse(ev.data);
     for (const [id, v] of Object.entries(s.positions)) { const it = byId[id]; if (it) it.target = v; }
+    if (s.leds) showLeds(s.leds);
     if (!$("smooth").checked) items.forEach(it => { it.shown = it.target; place(it); });
     $("seq").textContent = s.seq; lastT = s.t; tableDirty = true;
   };

@@ -20,6 +20,12 @@ POST /api/state body, any of (can be combined):
     {"all": 150}                                            every motor
     {"layers": {"1": 200}}                                  every motor of a layer
 Addresses: "L0@45" / "0@45" (layer@angle), "can1:3" (bus:can_id).
+LED strip (ring around the base, ../led_strip/led_strip.json: count, zero_index, direction):
+    {"led_ranges": [[start, stop, r, g, b], ...]}     same as the strip's own command (stop exclusive)
+    {"leds": [[r, g, b], ...]}                          every LED, by LED number
+    {"led_angles": {"90": [255, 0, 0]}}                 the LED nearest to an angle
+The state carries "leds": [[r, g, b] per LED number]; /api/config carries "led_strip" with the
+angle of every LED ("angles_deg").
 Reply: {"ok", "seq", "applied", "clamped": [ids], "errors": [msgs]}
 """
 import argparse
@@ -32,26 +38,47 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "web")
+LED_DIR = os.path.join(os.path.dirname(HERE), "led_strip")
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml"}
 
 
+def load_led_strip(path):
+    """The LED ring from led_strip.json (None if missing / no count), with every LED's angle."""
+    if not path or not os.path.isfile(path):
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
+    try:
+        import led_strip
+        cfg = led_strip.load_config(path)
+        angles = led_strip.led_angles(cfg)
+    except (ImportError, ValueError) as e:
+        print(f"LED strip not shown ({path}: {e})", flush=True)
+        return None
+    return {"count": len(angles), "zero_index": int(cfg.get("zero_index", 0)) % len(angles),
+            "direction": cfg.get("direction", "ccw"), "radius_mm": float(cfg.get("radius_mm", 520)),
+            "angles_deg": angles}
+
+
 class Simulator:
-    def __init__(self, config_path):
+    def __init__(self, config_path, led_path=None):
         with open(config_path) as f:
             self.config = json.load(f)
         self.motors = {m["id"]: m for m in self.config["motors"]}
         self.by_layer_angle = {(m["layer"], round(float(m["angle_deg"]), 3)): m for m in self.config["motors"]}
         self.by_can = {(m["bus"], int(m["can_id"])): m for m in self.config["motors"]}
+        self.config["led_strip"] = self.led = load_led_strip(led_path)
         self.cond = threading.Condition()
         self.seq = 0
         self.t = time.time()
         self.positions = {}
+        self.leds = []
         self.reset()
 
     def reset(self):
         with self.cond:
             self.positions = {i: float(m.get("current_position_mm", m["min_length_mm"])) for i, m in self.motors.items()}
+            self.leds = [[0, 0, 0] for _ in range(self.led["count"] if self.led else 0)]
             self._changed()
 
     def _changed(self):
@@ -59,14 +86,48 @@ class Simulator:
         self.t = time.time()
         self.cond.notify_all()
 
+    def _snap(self):
+        return {"seq": self.seq, "t": self.t, "positions": dict(self.positions),
+                "leds": [list(c) for c in self.leds]}
+
     def snapshot(self):
         with self.cond:
-            return {"seq": self.seq, "t": self.t, "positions": dict(self.positions)}
+            return self._snap()
 
     def wait_change(self, seq, timeout):
         with self.cond:
             self.cond.wait_for(lambda: self.seq != seq, timeout=timeout)
-            return {"seq": self.seq, "t": self.t, "positions": dict(self.positions)}
+            return self._snap()
+
+    # --- LED strip ----------------------------------------------------------
+    def _led_updates(self, body, errors):
+        """[(index, [r, g, b])] from led_ranges / leds / led_angles."""
+        out = []
+        if not any(k in body for k in ("led_ranges", "leds", "led_angles")):
+            return out
+        if not self.led:
+            errors.append("no LED strip configured (../led_strip/led_strip.json)")
+            return out
+        n = self.led["count"]
+
+        def rgb(v):
+            r, g, b = (max(0, min(255, int(x))) for x in v)
+            return [r, g, b]
+        try:
+            for item in body.get("led_ranges") or []:
+                start, stop = max(0, int(item[0])), min(n, int(item[1]))
+                c = rgb(item[2:5])
+                out += [(i, c) for i in range(start, stop)]
+            for i, c in enumerate((body.get("leds") or [])[:n]):
+                out.append((i, rgb(c)))
+            angles = self.led["angles_deg"]
+            for deg, c in (body.get("led_angles") or {}).items():
+                d = float(deg) % 360.0
+                i = min(range(n), key=lambda k: min(abs(angles[k] - d), 360 - abs(angles[k] - d)))
+                out.append((i, rgb(c)))
+        except (TypeError, ValueError, IndexError) as e:
+            errors.append(f"bad LED data: {e}")
+        return out
 
     # --- addressing -------------------------------------------------------
     def resolve(self, addr):
@@ -132,6 +193,7 @@ class Simulator:
                 add(item, item.get("position_mm", item.get("position")))
         elif pos is not None:
             errors.append("positions must be an object or a list")
+        led_updates = self._led_updates(body, errors)
 
         clamped = []
         with self.cond:
@@ -141,10 +203,13 @@ class Simulator:
                     clamped.append(m["id"])
                     v = min(max(v, lo), hi)
                 self.positions[m["id"]] = v
-            if updates:
+            for i, c in led_updates:
+                self.leds[i] = c
+            if updates or led_updates:
                 self._changed()
             seq = self.seq
-        return {"ok": not errors, "seq": seq, "applied": len(updates), "clamped": clamped, "errors": errors}
+        n = len(updates) + len(led_updates)
+        return {"ok": not errors, "seq": seq, "applied": n, "clamped": clamped, "errors": errors}
 
 
 def make_handler(sim, quiet):
@@ -236,11 +301,14 @@ def main():
     ap.add_argument("--bind", default="127.0.0.1", help="0.0.0.0 to accept other machines")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--quiet", action="store_true", help="no per-request log")
+    ap.add_argument("--leds", default=os.path.join(LED_DIR, "led_strip.json"),
+                    help="LED ring config (count, zero_index, direction); '' = no LED strip")
     args = ap.parse_args()
-    sim = Simulator(args.config)
+    sim = Simulator(args.config, args.leds)
     srv = ThreadingHTTPServer((args.bind, args.port), make_handler(sim, args.quiet))
     srv.daemon_threads = True
-    print(f"{len(sim.motors)} motors from {args.config}; viewer: http://{args.bind}:{args.port}/", flush=True)
+    led = f", LED ring of {sim.led['count']}" if sim.led else ""
+    print(f"{len(sim.motors)} motors from {args.config}{led}; viewer: http://{args.bind}:{args.port}/", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

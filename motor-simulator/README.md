@@ -50,8 +50,8 @@ Spacing: L0 every 45°, L1 every 22.5°, L2 every 15°.
 
 | | |
 |---|---|
-| `GET /api/config` | contents of motors.json |
-| `GET /api/state` | `{"seq", "t", "positions": {id: mm}}` |
+| `GET /api/config` | contents of motors.json, plus `led_strip` (`count`, `zero_index`, `direction`, `radius_mm`, `angles_deg` per LED number) |
+| `GET /api/state` | `{"seq", "t", "positions": {id: mm}, "leds": [[r, g, b] per LED number]}` |
 | `GET /api/events` | Server-Sent Events, the state above pushed on each change |
 | `POST /api/state` | set positions, values are clamped to each motor's [min, max] |
 | `POST /api/reset` | back to `current_position_mm` |
@@ -63,7 +63,14 @@ Spacing: L0 every 45°, L1 every 22.5°, L2 every 15°.
 {"positions": [{"layer": 0, "angle": 45, "position_mm": 120}, {"bus": "can1", "can_id": 3, "position_mm": 50}]}
 {"all": 150}
 {"layers": {"1": 200}}
+{"led_ranges": [[0, 10, 255, 0, 0]]}       LED strip: start (incl.), stop (excl.), r g b = the strip's own command
+{"leds": [[255, 0, 0], [0, 255, 0], ...]}  every LED by number
+{"led_angles": {"90": [0, 0, 255]}}        the LED nearest to an angle (motor angles: 0 = +X, ccw)
 ```
+
+LED strip: the ring of LEDs around the base, from `../led_strip/led_strip.json` (`count`, `zero_index`
+= the LED at 0°, `direction` ccw / cw; `--leds ''` = none). The control page's LED commands are sent
+here too, so the viewer shows what the real strip shows.
 
 Reply: `{"ok", "seq", "applied", "clamped": [ids], "errors": [...]}`.
 
@@ -77,3 +84,6 @@ Drag to rotate, right-drag to pan, scroll to zoom; 3D / top / side presets. Hove
 click a sphere or a table row to select it and move it with the slider (this sends to the server).
 "smooth" animates between updates (display only, the state itself jumps). Layers can be hidden.
 The buttons (all up / middle / down, wave demo, reset) send to the server like any other client.
+The LED ring sits on the edge of the base plate; LED 0 is labelled (all numbers with "labels").
+LED strip panel: all / off / chase demo (goes round in LED-number order, to check `zero_index` and
+`direction`); simulator only, nothing reaches the real strip.

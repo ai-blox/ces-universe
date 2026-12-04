@@ -103,7 +103,8 @@
    <span class="dim" id="ledlast"></span>
   </div>
   <p class="note">USB 303a:a1b2 at /dev/led_strip (udev rule led_strip/92-led-strip.rules). Command sent: <i>start stop r g b</i>
-   (start inclusive, stop exclusive). "All" needs the LED count in led_strip/led_strip.json. Animations: later.</p>
+   (start inclusive, stop exclusive). Also sent to the simulator's LED ring when it runs. Ring layout
+   (count, LED at 0°, direction) in led_strip/led_strip.json. Animations: later.</p>
  </section>
 
  <section class="wide"><h2>Status</h2><div id="msg"></div></section>
@@ -232,8 +233,9 @@ function renderLed(l){
   $("ledst").textContent=l.present?`(${l.port}${l.count?", "+l.count+" LEDs":", count unknown"})`:`(${l.port} not found)`;
   $("ledst").style.color=l.present?"":"var(--bad)";
   $("ledlast").textContent=l.last?"last: "+l.last:"";
-  $("ledon").disabled=$("ledoff").disabled=!l.present||!l.count;
-  $("ledset").disabled=!l.present;
+  const any=l.present||(S&&S.services.simulator&&S.services.simulator.running);   // strip and/or simulator
+  $("ledon").disabled=$("ledoff").disabled=!any||!l.count;
+  $("ledset").disabled=!any;
 }
 
 // ---------- polling ----------

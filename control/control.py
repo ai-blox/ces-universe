@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -317,8 +318,21 @@ class Leds:
                 pass
             self.strip = None
 
+    def _to_simulator(self, start, stop, rgb):
+        """Same command to the simulator's LED ring (if it runs). Returns an error text or None."""
+        url = f"http://127.0.0.1:{SERVICES['simulator']['port']}/api/state"
+        body = json.dumps({"led_ranges": [[start, stop, *rgb]]}).encode()
+        try:
+            req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=0.5).close()
+            return None
+        except (OSError, ValueError) as e:
+            return str(e)
+
     def set(self, start, stop, rgb):
+        """To the real strip and to the simulator; fails only if neither got it."""
         c = self.cfg()
+        strip_err, reply = None, ""
         with self.lock:
             for attempt in (1, 2):    # a stale fd (strip unplugged / replugged): reopen once
                 try:
@@ -326,14 +340,20 @@ class Leds:
                         self.strip = self.mod.LedStrip(c.get("port", "/dev/led_strip"), c.get("count"))
                     self.strip.count = c.get("count")
                     self.strip.set(start, stop, *rgb)
+                    reply = self.strip.read_reply(0.03).strip()
+                    strip_err = None
                     break
-                except OSError:
+                except OSError as e:
                     self._close()
-                    if attempt == 2:
-                        raise
-            reply = self.strip.read_reply(0.03).strip()
+                    strip_err = str(e)
+        sim_err = self._to_simulator(start, stop, rgb)
+        if strip_err and sim_err:
+            raise RuntimeError(f"LED strip: {strip_err}; simulator: {sim_err}")
         self.last = f"{start} {stop} {rgb[0]} {rgb[1]} {rgb[2]}"
-        return f"LEDs {start}..{stop - 1} = {rgb[0]},{rgb[1]},{rgb[2]}" + (f" (strip: {reply})" if reply else "")
+        where = "strip + simulator" if not (strip_err or sim_err) else \
+            ("simulator only (strip: " + strip_err + ")" if strip_err else "strip only (simulator not running)")
+        return (f"LEDs {start}..{stop - 1} = {rgb[0]},{rgb[1]},{rgb[2]} -> {where}"
+                + (f" (strip says: {reply})" if reply else ""))
 
     def close(self):
         with self.lock:

@@ -11,6 +11,11 @@ Protocol (one text line per command):   <start> <stop> <r> <g> <b>\\n
     python3 led_strip.py off                    the whole strip black
     python3 led_strip.py chase [--color white]  one LED runs along the strip (find the count / order)
     python3 led_strip.py raw "0 5 0 0 255"      send one line as is, print what comes back
+    python3 led_strip.py angle 90 red           the LED nearest to 90 deg (motor angles: 0 = +X, ccw)
+    python3 led_strip.py map                    LED number -> angle (from led_strip.json)
+
+Ring (led_strip.json): count LEDs around the base, zero_index = the LED at 0 deg, direction = ccw / cw
+(the way the LED numbers go, seen from above). led_angle / led_at_angle / led_angles convert.
 
 Port: /dev/led_strip (udev alias, 92-led-strip.rules), else --port. The port stays open (opening it
 toggles DTR, so it is opened once, not per command). Standard library only (no pyserial).
@@ -50,6 +55,36 @@ def load_config(path=CONFIG):
             return json.load(f)
     except (OSError, ValueError):
         return {}
+
+
+# --- ring geometry: LED number <-> angle (led_strip.json: count, zero_index, direction) ----------
+# Angles as for the motors: 0 deg = +X, counter-clockwise seen from above.
+def _ring(cfg):
+    n = int(cfg.get("count") or 0)
+    if n <= 0:
+        raise ValueError("LED count unknown: set \"count\" in led_strip.json")
+    d = str(cfg.get("direction", "ccw")).lower()
+    if d not in ("ccw", "cw"):
+        raise ValueError(f"direction must be 'ccw' or 'cw', not {d!r}")
+    return n, int(cfg.get("zero_index", 0)) % n, (1 if d == "ccw" else -1)
+
+
+def led_angle(cfg, i: int) -> float:
+    """Angle (deg, 0..360) of LED number i."""
+    n, z, s = _ring(cfg)
+    return (s * ((i - z) % n) * 360.0 / n) % 360.0
+
+
+def led_at_angle(cfg, deg: float) -> int:
+    """LED number nearest to the angle deg."""
+    n, z, s = _ring(cfg)
+    return (z + s * round((deg % 360.0) / (360.0 / n))) % n
+
+
+def led_angles(cfg) -> list:
+    """[angle of LED 0, angle of LED 1, ...]."""
+    n, _, _ = _ring(cfg)
+    return [round(led_angle(cfg, i), 3) for i in range(n)]
 
 
 class LedStrip:
@@ -153,17 +188,31 @@ def main():
     p.add_argument("--delay", type=float, default=0.05)
     p = sub.add_parser("raw")
     p.add_argument("line")
+    p = sub.add_parser("angle", help="the LED nearest to an angle (deg, motor convention)")
+    p.add_argument("deg", type=float)
+    p.add_argument("color", nargs="?", default="white")
+    sub.add_parser("map", help="print LED number -> angle (no port needed)")
     a = ap.parse_args()
+    cfg["count"] = a.count
 
     try:
+        if a.cmd == "map":
+            for i, deg in enumerate(led_angles(cfg)):
+                print(f"LED {i:3d}: {deg:7.2f} deg")
+            return
         if a.cmd == "set":
             rgb = tuple(int(v) for v in a.color) if len(a.color) == 3 else parse_color(a.color[0])
-        elif a.cmd in ("fill", "chase"):
+        elif a.cmd in ("fill", "chase", "angle"):
             rgb = parse_color(a.color)
+        if a.cmd == "angle":
+            led = led_at_angle(cfg, a.deg)
+            print(f"{a.deg:g} deg -> LED {led} (at {led_angle(cfg, led):g} deg)")
     except ValueError as e:
         raise SystemExit(str(e))
     with LedStrip(a.port, a.count) as s:
-        if a.cmd == "set":
+        if a.cmd == "angle":
+            s.set(led, led + 1, *rgb)
+        elif a.cmd == "set":
             s.set(a.start, a.stop, *rgb)
         elif a.cmd == "fill":
             s.fill(*rgb)
