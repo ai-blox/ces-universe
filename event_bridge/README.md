@@ -170,7 +170,31 @@ and draws the detected middle finger in red.
 The person's direction: `camera_angle_range` maps the left..right of the image to motor angles
 (default left = 180 deg, right = 0 deg); set it to how the camera faces the installation.
 
+## Lights (`lights.py`, config `"lights"`)
+
+The LED strip (24 LEDs around the base, `../led_strip`) and the RGB bulb on every ball have their
+own rules, played at the same time as the motor rule. One list per target; the first rule whose
+condition is on plays, none = black.
+
+- `strip`: `person: blue round` (effect `spin`): while a person is there, a blue head with a fading
+  tail goes round the ring (`period_s`, `tail_deg`, `direction` ccw/cw, `color`). LED angles come from
+  `../led_strip/led_strip.json` (`zero_index`, `direction`).
+- `bulbs`: `hand aim` (effect `hand_aim`): each raised hand lights the bulb of the ball it aims at:
+  direction = the hand's angle, ring = its height (`low` → inner ring, `high` → outer ring), like the
+  hand arrows on the debug page. Only a ball with a DMX address in `layout_target.json` (mapper.py)
+  has a bulb: if the aimed ball has none, nothing lights.
+
+Outputs: sink `simulator` / `both` → the simulator (LED ring + bulbs, via the same DMX channels);
+`motors` / `both` → the real strip (`/dev/led_strip`) and DMX adapter (`/dev/dmx`) when present.
+Sent from background threads (the motor loop never waits). On exit everything goes black. The
+debug page shows the playing light rules, where each hand aims and which bulbs are lit. Don't use the
+mapper's Blink or the control page's LED buttons while the bridge runs (one writer per device; the
+control page refuses).
+
 ## Adding things
+
+- New light effect: strip `(led angle, t, ctx, params) -> (r, g, b)` in `STRIP_EFFECTS`, bulbs
+  `(places, ctx, active, params) -> ({place: rgb}, info)` in `BULB_EFFECTS` (`lights.py`).
 
 - New effect: a function `(m, t, ctx, params) -> 0..1` in `effects.py`, added to `EFFECTS`.
 - New event: compute a raw boolean in `Detector.update()` and add its name to `self.conds`.

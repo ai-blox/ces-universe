@@ -382,15 +382,24 @@ function connect() {
   const es = new EventSource("/api/events");
   es.onopen = () => { $("dot").classList.add("on"); $("conn").textContent = "connected"; };
   es.onerror = () => { $("dot").classList.remove("on"); $("conn").textContent = "disconnected – retrying"; };
-  es.onmessage = ev => {
-    const s = JSON.parse(ev.data);
+  // keep only the newest message; it is applied once per drawn frame (applyLatest), so a slow
+  // screen skips old states instead of working through a backlog
+  es.onmessage = ev => { latest = ev.data; };
+}
+let latest = null;
+function applyLatest() {
+  if (latest === null) return;
+  const s = JSON.parse(latest); latest = null;
+  {
     for (const [id, v] of Object.entries(s.positions)) { const it = byId[id]; if (it) it.target = v; }
-    if (s.leds) showLeds(s.leds);
+    if (s.leds_hex) showLeds(s.leds_hex.match(/.{6}/g).map(h => [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16))));
+    else if (s.leds) showLeds(s.leds);
+    if (s.bulbs_lit) { for (const it of items) it.bulb = s.bulbs_lit[it.m.id] || [0, 0, 0]; highlight(); }
     if (s.dmx_map) { dmxMap = s.dmx_map; $("bulbinfo").textContent = `(${Object.keys(dmxMap).length} of ${items.length} with a DMX address)`; }
     if (s.bulbs) { for (const [id, c] of Object.entries(s.bulbs)) { const it = byId[id]; if (it) it.bulb = c; } highlight(); }
     if (!$("smooth").checked) items.forEach(it => { it.shown = it.target; place(it); });
     $("seq").textContent = s.seq; lastT = s.t; tableDirty = true;
-  };
+  }
 }
 connect();
 setInterval(() => {
@@ -408,6 +417,7 @@ new ResizeObserver(resize).observe(view); resize();
 let prev = performance.now();
 renderer.setAnimationLoop(now => {
   const dt = Math.min((now - prev) / 1000, 0.1); prev = now;
+  applyLatest();
   if ($("smooth").checked) {
     const k = 1 - Math.exp(-dt * 12);
     for (const it of items) if (Math.abs(it.target - it.shown) > 0.05) { it.shown += (it.target - it.shown) * k; place(it); }

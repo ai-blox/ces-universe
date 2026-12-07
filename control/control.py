@@ -340,6 +340,7 @@ class Leds:
                         self.strip = self.mod.LedStrip(c.get("port", "/dev/led_strip"), c.get("count"))
                     self.strip.count = c.get("count")
                     self.strip.set(start, stop, *rgb)
+                    self.strip.show()
                     reply = self.strip.read_reply(0.03).strip()
                     strip_err = None
                     break
@@ -394,6 +395,8 @@ def main():
         if path == "/api/service/start":
             if SERVICES.get(b["name"], {}).get("can") and job.running():
                 raise RuntimeError(f"job '{job.name}' is running: wait for it")
+            if b["name"] == "bridge":
+                leds.close()              # the bridge drives the LED strip: hand the port over
             return svc.start(b["name"], b.get("sink"))
         if path == "/api/service/stop":
             return svc.stop(b["name"])
@@ -429,6 +432,8 @@ def main():
                     "--speed", str(float(b.get("speed", 5)))]
             return start_job("all to bottom", argv)
         if path == "/api/led":
+            if svc.pids("bridge"):
+                raise RuntimeError("the bridge is running (it drives the LED strip): stop it first")
             count = leds.status()["count"]
             if b.get("all"):
                 if not count:

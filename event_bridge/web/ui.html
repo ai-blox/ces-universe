@@ -213,6 +213,13 @@ function renderVals(){
     ["middle finger",c.middle_finger_side],
     ["both-hands gesture",c.gesture?c.gesture.state:null],["last gesture s",c.gesture&&c.gesture.duration_s],
     ["gestures",c.gesture&&c.gesture.count],["smile",c.smile]];
+  const L=S.lights;
+  const sp=L&&L.strip_port;
+  if(L) rows.push(["light strip",L.strip?`${L.strip} (${L.strip_on} on)`:"off"],
+    ["strip port",sp&&sp.updates_s!=null?`${sp.updates_s} upd/s, ${sp.ms_avg??"–"} ms avg, ${sp.ms_max??"–"} ms max`:null],
+    ["light bulbs",L.bulbs||"off"],
+    ["hand aims at",L.aims&&Object.keys(L.aims).length?Object.entries(L.aims).map(([s,p])=>s+" → "+p).join(", "):null],
+    ["bulbs lit",L.lit&&L.lit.length?L.lit.join(" "):(L.aims&&Object.keys(L.aims).length?"none (no bulb there)":null)]);
   $("vals").innerHTML=rows.map(([k,v])=>`<span>${k}</span><span>${fmt(v)}</span>`).join("");
 }
 let lastLog=null;

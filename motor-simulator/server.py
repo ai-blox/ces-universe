@@ -8,7 +8,9 @@ Endpoints:
     GET  /                  3D viewer
     GET  /api/config        motors.json (static configuration)
     GET  /api/state         {"seq", "t", "positions": {id: mm}}
-    GET  /api/events        Server-Sent Events: the state above, pushed on every change
+    GET  /api/events        Server-Sent Events: the state above, pushed on change (at most 30/s,
+                            always the latest; compact: "leds_hex", "bulbs_lit" = only the lit
+                            bulbs, "dmx_map" only when it changed)
     POST /api/state         set positions (see below); values are clamped to [min, max]
     POST /api/reset         back to current_position_mm from motors.json
 
@@ -42,6 +44,7 @@ Reply: {"ok", "seq", "applied", "clamped": [ids], "errors": [msgs]}
 import argparse
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -52,6 +55,7 @@ WEB = os.path.join(HERE, "web")
 LED_DIR = os.path.join(os.path.dirname(HERE), "led_strip")
 LAYOUT = os.path.join(os.path.dirname(HERE), "event_bridge", "layout_target.json")
 DMX_LETTERS = set("rgbwdx")
+SSE_HZ = 30.0          # max pushes per second to a viewer (/api/events)
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml"}
 
@@ -382,19 +386,40 @@ def make_handler(sim, quiet):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.close_connection = True
+            # Never let updates pile up for a slow viewer (they made it seconds late, then it jumped):
+            # a small socket buffer makes the write block instead of queueing, and at most SSE_HZ
+            # pushes per second; each push is the LATEST state (states in between are skipped).
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 8192)
+            except OSError:
+                pass
+            last_map = [None]
+
+            def compact(s):
+                """Smaller event (~1 KB instead of ~2.3): lit bulbs only ("bulbs_lit", the others are
+                off), LED colours as one hex string, the DMX map only when it changed."""
+                out = {"seq": s["seq"], "t": s["t"], "positions": s["positions"],
+                       "leds_hex": "".join("%02x%02x%02x" % tuple(c) for c in s["leds"]),
+                       "bulbs_lit": {k: c for k, c in s["bulbs"].items() if any(c)}}
+                if s["dmx_map"] != last_map[0]:
+                    out["dmx_map"] = last_map[0] = s["dmx_map"]
+                return b"data: " + json.dumps(out, separators=(",", ":")).encode() + b"\n\n"
+
             snap = sim.snapshot()
             try:
-                self.wfile.write(b"data: " + json.dumps(snap).encode() + b"\n\n")
+                self.wfile.write(compact(snap))
                 self.wfile.flush()
                 while True:
+                    sent_at = time.time()
                     new = sim.wait_change(snap["seq"], timeout=15)
                     if new["seq"] == snap["seq"]:
                         self.wfile.write(b": ping\n\n")          # keep-alive
                     else:
-                        snap = new
-                        self.wfile.write(b"data: " + json.dumps(snap).encode() + b"\n\n")
+                        time.sleep(max(0.0, 1.0 / SSE_HZ - (time.time() - sent_at)))
+                        snap = sim.snapshot()                      # latest, after the wait
+                        self.wfile.write(compact(snap))
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
     return Handler

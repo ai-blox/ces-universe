@@ -31,6 +31,18 @@
     "watch_objects": ["cell_phone", "cup", "bottle"]
   },
 
+  "lights": {
+    "rate_hz": 20,
+    "strip": [
+      {"name": "person: blue round", "when": "person", "effect": "spin",
+       "params": {"color": [0, 0, 255], "period_s": 4.0, "tail_deg": 90, "direction": "ccw", "base": 0.0}}
+    ],
+    "bulbs": [
+      {"name": "hand aim", "when": "hand_up", "effect": "hand_aim",
+       "params": {"color": [255, 255, 255], "low": 0.35, "high": 0.9}}
+    ]
+  },
+
   "idle": {"effect": "breathe", "params": {"base": 0.1, "amp": 0.08, "period_s": 6}},
 
   "rules": [

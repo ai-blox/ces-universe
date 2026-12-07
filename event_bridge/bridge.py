@@ -5,6 +5,9 @@ Reads the /meta stream of pose_json_stream.py (persons, hands, smile, objects, d
 debounced conditions (detectors.py), picks the motion pattern of the highest-priority active rule
 (config.json), computes a height for every motor (effects.py), limits the speed, and sends the
 positions to the sink (sinks.py: the motor simulator for now).
+Lights (lights.py, config "lights"): the LED strip and the bulbs on the balls have their own rules,
+played at the same time as the motor rule (e.g. blue round on the strip while a person is there,
+the bulb a raised hand aims at).
 
 Debug page (tracking overlay, conditions, rules, motors, event log; conditions and rules can be
 switched off live): http://127.0.0.1:8090/
@@ -33,6 +36,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 from hand_open import events as device_frames  # noqa: E402
 from detectors import Detector                 # noqa: E402
 from effects import AUTO, EFFECTS              # noqa: E402
+from lights import Lights                      # noqa: E402
 from sinks import apply_layer_lengths, load_layout, make_sink       # noqa: E402
 
 LOG = collections.deque(maxlen=200)            # (unix time, text) for the debug page
@@ -58,8 +62,8 @@ def replay_frames(path, loop):
 
 
 class Bridge:
-    def __init__(self, cfg, motors, sink):
-        self.cfg, self.sink = cfg, sink
+    def __init__(self, cfg, motors, sink, lights=None):
+        self.cfg, self.sink, self.lights = cfg, sink, lights
         self.motors = motors
         rmax = max(m["radius_mm"] for m in motors) or 1.0
         for m in motors:
@@ -170,6 +174,8 @@ class Bridge:
             ctx = dict(self.det.ctx, active=self.det.active)
             if now - self._fps_t >= 1.0:
                 self.fps, self.n_frames, self._fps_t = self.n_frames / (now - self._fps_t), 0, now
+        if self.lights:
+            self.lights.tick(ctx, ctx["active"], now)
         name = rule["name"]
         start = t0 if t0 is not None else now
         if self.current is None or self.current[0] != name or (t0 is not None and self.current[1] != t0):
@@ -242,6 +248,7 @@ class Bridge:
                 "watch_objects": self.cfg["detection"].get("watch_objects", []),
                 "min_person_score": self.cfg["detection"].get("min_person_score", 0.5),
                 "hand_up_at": self.cfg["detection"].get("hand_up_at", 0.35),
+                "lights": self.lights.snapshot() if self.lights else None,
             }
 
 
@@ -280,7 +287,12 @@ def main():
     motors = apply_layer_lengths(load_layout(layout, cfg["sink"].get("url", "http://127.0.0.1:8000")),
                                  cfg.get("layer_length_mm"))
     sink = make_sink(cfg, motors)
-    bridge = Bridge(cfg, motors, sink)
+    lights = None
+    if cfg.get("lights"):
+        lay = cfg.get("motors", {}).get("layout", "layout_target.json")
+        lights = Lights(cfg, motors, cfg["sink"]["type"],
+                        lay if os.path.isabs(lay) else os.path.join(HERE, lay), log)
+    bridge = Bridge(cfg, motors, sink, lights)
 
     def on_term(*_):
         raise KeyboardInterrupt          # kill / systemctl stop: same clean exit (motors stopped)
@@ -299,6 +311,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if lights:
+            lights.close()               # strip + bulbs black
         if hasattr(sink, "close"):
             sink.close()
 
