@@ -1,6 +1,0 @@
-12:17:56 [[92mINFO[0m] Dump used CLI arguments to: /home/ubuntu/voyager-sdk/hand_models/compile_test/cli_args.json
-12:17:56 [[92mINFO[0m] Dump used compiler configuration to: /home/ubuntu/voyager-sdk/hand_models/compile_test/conf.json
-12:17:56 [[92mINFO[0m] Input model has static input shape(s): ((1, 224, 224, 3),). Use it for quantization.
-12:17:56 [[92mINFO[0m] Data layout of the input model: NHWC
-12:17:56 [[92mINFO[0m] Using dataset of size 20 for calibration.
-12:18:25 [[91mERROR[0m] Quantization failed!

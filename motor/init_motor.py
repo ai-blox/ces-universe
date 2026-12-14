@@ -41,8 +41,8 @@ only stopped when it does not answer for --comm-timeout seconds.
   than a loaded motor can follow (it overshoots).
 --set-id (alias --new-id): change the ID without the UI (addressed 0x20/0x05, other motors
 untouched, refused if the new ID is already on the bus). Also enables the CAN ID filter
-(broadcast ignore). The new ID is not read back: both changes only take effect after a power
-cycle. The limits entry follows the motor to the new ID.
+(broadcast ignore, active after a power cycle). Afterwards it checks which ID answers: on RS485
+the new ID is active at once, otherwise power-cycle. The limits entry follows the motor.
 
 Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
         python3 init_motor.py --id 2 --set-id 4
@@ -475,7 +475,8 @@ def check_new_id(m: RMDMotor, new: int):
 def write_new_id(m: RMDMotor, new: int) -> str:
     """Enable the CAN ID filter (CAN only) and write the new ID to THIS motor (0x20/0x05,
     addressed; never the 0x79 broadcast), then move its limits entry to the new ID.
-    The new ID is not verified (it only becomes active after a power cycle).
+    Afterwards checks which ID answers: if the new one does (RS485 switches at once),
+    m.id follows; otherwise the change is active after a power cycle.
     Raises TimeoutError/IOError if a write fails."""
     old = m.id
     flt = ""
@@ -489,8 +490,13 @@ def write_new_id(m: RMDMotor, new: int) -> str:
         save_motor_limits(new, entry)
         save_motor_limits(old, None)
         moved = f"; limits entry moved to ID {new}"
-    return (f"motor {old}: {flt}ID {old} -> {new} written{moved}. Next time: --id {new}\n"
-            f"please restart the motor to test changes")
+    answering = m.scan_ids([new, old], timeout=0.1)
+    if new in answering:
+        m.id = new
+        state = f"motor now answers on ID {new}"
+    else:
+        state = f"still answers on ID {old}: power-cycle the motor to activate ID {new}"
+    return f"motor {old}: {flt}ID {old} -> {new} written{moved}; {state}. Next time: --id {new}"
 
 
 def auto_multi(a):

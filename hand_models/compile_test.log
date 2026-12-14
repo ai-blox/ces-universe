@@ -1,26 +1,0 @@
-12:17:56 [[92mINFO[0m] Dump used CLI arguments to: /home/ubuntu/voyager-sdk/hand_models/compile_test/cli_args.json
-12:17:56 [[92mINFO[0m] Dump used compiler configuration to: /home/ubuntu/voyager-sdk/hand_models/compile_test/conf.json
-12:17:56 [[92mINFO[0m] Input model has static input shape(s): ((1, 224, 224, 3),). Use it for quantization.
-12:17:56 [[92mINFO[0m] Data layout of the input model: NHWC
-12:17:56 [[92mINFO[0m] Using dataset of size 20 for calibration.
-[0;93m2026-11-16 12:18:09.307692073 [W:onnxruntime:Default, device_discovery.cc:164 DiscoverDevicesForPlatform] GPU device discovery failed: device_discovery.cc:89 ReadFileContents Failed to open file: "/sys/class/drm/card1/device/vendor"[m
-Node 'model_1/model/global_average_pooling2d/Mean_Squeeze__594' implements operator 'Squeeze', which may not be supported.
-The operator compatibility warnings above suggest this model may not be supported by the Axelera Compiler.
-Calibrating... -------------------- |   0% | ?it/s | 20it |Calibrating... #------------------- |   5% |  3.56it/s | 20it |Calibrating... ##------------------ |  10% |  2.52it/s | 20it |Calibrating... ###----------------- |  15% |  2.95it/s | 20it |Calibrating... ####---------------- |  20% |  3.08it/s | 20it |Calibrating... #####--------------- |  25% |  3.06it/s | 20it |Calibrating... ######-------------- |  30% |  3.00it/s | 20it |Calibrating... #######------------- |  35% |  3.17it/s | 20it |Calibrating... ########------------ |  40% |  3.24it/s | 20it |Calibrating... #########----------- |  45% |  3.26it/s | 20it |Calibrating... ##########---------- |  50% |  3.27it/s | 20it |Calibrating... ###########--------- |  55% |  3.33it/s | 20it |Calibrating... ############-------- |  60% |  3.33it/s | 20it |Calibrating... #############------- |  65% |  3.23it/s | 20it |Calibrating... ##############------ |  70% |  3.20it/s | 20it |Calibrating... ###############----- |  75% |  3.29it/s | 20it |Calibrating... ################---- |  80% |  3.32it/s | 20it |Calibrating... #################--- |  85% |  3.40it/s | 20it |Calibrating... ##################-- |  90% |  3.48it/s | 20it |Calibrating... ###################- |  95% |  3.51it/s | 20it |Calibrating... #################### | 100% |  3.59it/s | 20it |Calibrating... #################### | 100% |  3.28it/s | 20it |
-Process SpawnProcess-1:
-Traceback (most recent call last):
-  File "/home/ubuntu/.pyenv/versions/3.10.6/lib/python3.10/multiprocessing/process.py", line 314, in _bootstrap
-    self.run()
-  File "/home/ubuntu/.pyenv/versions/3.10.6/lib/python3.10/multiprocessing/process.py", line 108, in run
-    self._target(*self._args, **self._kwargs)
-  File "/home/ubuntu/voyager-sdk/venv/lib/python3.10/site-packages/axelera/compiler/compile.py", line 754, in _quantize_model
-    quantized_model = top_level.quantize(input_model, config)
-  File "/home/ubuntu/voyager-sdk/venv/lib/python3.10/site-packages/axelera/compiler/utils/error_report.py", line 65, in wrapper
-    return func(*args, **kwargs)
-  File "/home/ubuntu/voyager-sdk/venv/lib/python3.10/site-packages/axelera/compiler/top_level.py", line 254, in quantize
-    exporter = qti.GraphExporterV2(
-  File "/home/ubuntu/voyager-sdk/venv/lib/python3.10/site-packages/axelera/qtools_tvm_interface/graph_exporter_v2/graph_exporter.py", line 136, in __init__
-    raise RuntimeError(
-RuntimeError: External op model_1_model_global_average_pooling2d_mean_squeeze__594_const_input1 found in the model (<class 'qtoolsv2.intermediate_representation.operators.constant.Constant'> op). QTools may have issues quantizing this model.
-12:18:25 [[91mERROR[0m] Quantization failed!
-EXIT 0

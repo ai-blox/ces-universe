@@ -56,14 +56,14 @@ class _CanBus:
         self.sock.send(struct.pack(self.FMT, can_id, len(data), data.ljust(8, b"\x00")))
 
     def recv(self, want_id=None):
-        """Next reply frame (id, data); want_id=None accepts any reply ID."""
+        """Next reply frame (id, data); want_id: one ID, a set of IDs, or None (any)."""
         end = time.time() + self.timeout
         while (left := end - time.time()) > 0:
             if not select.select([self.sock], [], [], left)[0]:
                 break
             cid, n, data = struct.unpack(self.FMT, self.sock.recv(16))
             cid &= socket.CAN_SFF_MASK
-            if want_id is None or cid == want_id:
+            if want_id is None or cid == want_id or (isinstance(want_id, (set, frozenset)) and cid in want_id):
                 return cid, data[:n]
         return None, b""
 
@@ -104,21 +104,23 @@ class RMDMotor:
     lost_replies = 0
     stale_replies = 0   # late replies to an earlier command, discarded
 
-    def transact(self, payload: bytes, dest: int = None) -> bytes:
+    def transact(self, payload: bytes, dest: int = None, reply_ids=None) -> bytes:
+        """reply_ids: motor IDs a reply may come from (default: dest only)."""
         payload = bytes(payload).ljust(8, b"\x00")
         tries = 1 if (payload[0] in self.NO_RETRY or dest == self.BROADCAST_ID) else 1 + self.RETRIES
         for t in range(tries):
             try:
-                return self._transact_once(payload, dest)
+                return self._transact_once(payload, dest, reply_ids)
             except TimeoutError:
                 if t == tries - 1:
                     raise
                 RMDMotor.lost_replies += 1
 
-    def _transact_once(self, payload: bytes, dest: int = None) -> bytes:
+    def _transact_once(self, payload: bytes, dest: int = None, reply_ids=None) -> bytes:
         dest = self.id if dest is None else dest
+        ok_ids = set(reply_ids) if reply_ids else {dest}
         if self.can:
-            return self._transact_can(payload, dest)
+            return self._transact_can(payload, dest, ok_ids)
         frame = bytes([0x3E, dest, 0x08]) + payload
         crc = crc16_modbus(frame)
         frame += struct.pack("<H", crc)
@@ -127,7 +129,7 @@ class RMDMotor:
         reply = self.ser.read(13)
         if len(reply) != 13:
             raise TimeoutError(f"no/short reply to cmd 0x{payload[0]:02X}: {reply.hex(' ')}")
-        if reply[0] != 0x3E or (dest != self.BROADCAST_ID and reply[1] != dest):
+        if reply[0] != 0x3E or (dest != self.BROADCAST_ID and reply[1] not in ok_ids):
             raise IOError(f"bad header: {reply.hex(' ')}")
         if struct.unpack("<H", reply[11:13])[0] != crc16_modbus(reply[:11]):
             raise IOError(f"CRC mismatch: {reply.hex(' ')}")
@@ -136,7 +138,7 @@ class RMDMotor:
             raise IOError(f"reply cmd 0x{data[0]:02X} != sent 0x{payload[0]:02X}")
         return data
 
-    def _transact_can(self, payload: bytes, dest: int) -> bytes:
+    def _transact_can(self, payload: bytes, dest: int, ok_ids=None) -> bytes:
         # broadcast (0xCD on RS485) maps to CAN ID 0x300 (0x79 ID setting, reply on 0x300)
         bcast = dest == self.BROADCAST_ID
         self.can.drain()
@@ -145,7 +147,7 @@ class RMDMotor:
         # after drain()); skip such stale frames and keep waiting for ours.
         end = time.time() + self.can.timeout
         while True:
-            cid, data = self.can.recv(0x300 if bcast else 0x240 + dest)
+            cid, data = self.can.recv(0x300 if bcast else {0x240 + i for i in (ok_ids or {dest})})
             if cid is None:
                 break
             if len(data) == 8 and data[0] == payload[0]:
@@ -194,11 +196,14 @@ class RMDMotor:
     def set_id(self, new_id: int):
         """Set the ID of THIS motor only (0x20 index 0x05, sent to the current ID).
 
-        Saved to ROM; the motor keeps answering on its old ID until it is power-cycled,
-        so self.id is NOT changed. Safe with several motors on the bus."""
+        Saved to ROM. On RS485 the L-4015 switches at once and already sends the reply
+        from the NEW ID (seen 2026-12-07), so a reply from either ID is accepted.
+        self.id is NOT changed: check with scan_ids() which ID answers now.
+        Safe with several motors on the bus."""
         if not 1 <= new_id <= 32:
             raise ValueError("ID must be 1..32")
-        self.function_control(0x05, new_id)
+        self.transact(bytes([0x20, 0x05, 0, 0]) + struct.pack("<i", new_id),
+                      reply_ids={self.id, new_id})
 
     def set_can_filter(self, enabled: bool = True):
         """0x20 index 0x02: CAN ID filter. Enabled = the motor ignores the 0x300/0x280
