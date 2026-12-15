@@ -89,7 +89,7 @@
    <div class="row" style="margin-top:8px">
     <span class="lamp" title="DMX start address of the RGB light at this place">light DMX</span>
     <input type="number" id="dmxin" min="1" max="512" placeholder="addr">
-    <button id="blink" title="flash this address white (all other DMX channels black)">Blink</button>
+    <button id="blink" title="red, green, blue, then white at this address (all other DMX channels black)">Blink</button>
     <button id="dmxset" class="pri">Assign light</button>
     <button id="dmxclear">No light</button>
    </div>
@@ -108,7 +108,8 @@
         "Available motors" to empty it.</li>
     <li>Or click a place, type an id, <kbd>Enter</kbd> (next place on the ring is selected).</li>
     <li><b>Wiggle</b> (<kbd>W</kbd>) moves the selected place's motor 10 mm up and back to check it.</li>
-    <li><b>Lights</b>: type a DMX address, <b>Blink</b> (<kbd>L</kbd>) flashes it white: see which light it is,
+    <li><b>Lights</b>: type a DMX address, <b>Blink</b> (<kbd>L</kbd>) shows <b>red, green, blue, then white</b>:
+        see which light it is (a wrong colour = wrong address or channel order),
         select that place, <b>Assign light</b> (<kbd>Enter</kbd> in the address field also assigns, goes to the
         next place and proposes the next address, +3 for RGB). The address stays with the place when ids are swapped.
         A light needs a motor at its place.</li>
@@ -169,7 +170,7 @@ async function load(){
     if(a.dmx!=null) lamp[a.id]={addr:a.dmx,ch:a.dmx_channels||"rgb"};}
   const n=prefillFree();
   setDirty(n>0); render();
-  $("blink").title=D.dmx?`flash this address white on ${D.dmx_port} (all other DMX channels black)`:`no DMX adapter (${D.dmx_port})`;
+  $("blink").title=D.dmx?`red, green, blue, then white at this address on ${D.dmx_port} (all other DMX channels black)`:`no DMX adapter (${D.dmx_port})`;
   msg(`${D.layout.length} places from the file, ${Object.values(lamp).filter(Boolean).length} lights`+(n?`, ${n} prefilled with the default ids (not saved yet)`:"")+
       `. Motors with limits: ${limitIds().join(" ")||"none"}`);
 }
@@ -296,7 +297,7 @@ async function blink(){
   if(!D.dmx||busy) return;
   if(!(addr>=1&&addr<=510)){msg("type a DMX address (1..510) to blink","err");return;}
   const lp=sel&&lamp[sel]&&lamp[sel].addr===addr?lamp[sel]:null;
-  busy=true; renderSide(); msg(`DMX ${addr}: blinking…`);
+  busy=true; renderSide(); msg(`DMX ${addr}: watch for red → green → blue → white…`);
   try{const r=await api("/api/blink",{address:addr,channels:lp?lp.ch:"rgb"});
       const owner=D.slots.find(s=>lamp[s.id]&&lamp[s.id].addr===addr);
       msg(`${r.msg}

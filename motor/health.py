@@ -5,6 +5,11 @@ Checks (read-only, nothing moves):
   1. bus      the CAN interface exists and can be opened
   2. motors   scans IDs 1..32 (addressed 0x9A reads, never a broadcast) and lists every
               motor that answers: model, temperature, voltage, error code
+     dup ids  every found ID gets a few addressed reads (0x90 encoder, 0x92 angle, 0x9C state)
+              and ALL replies are counted: 2+ replies to one read = 2+ motors share that ID.
+              Those IDs are left out of the quick actions (one set of limits can't fit two
+              motors). Not detected: a twin that is unpowered, or two motors whose replies
+              are bit-identical (the frames merge on the bus; the raw encoder makes that unlikely).
   3. position each motor's multi-turn angle against its limits in motor_limits.json:
               flags motors outside [lower, upper] (+/- GUARD_DEG), motors without limits,
               a multi-turn counter beyond RMDMotor.SAFE_MULTI_TURN_DEG, and motors in the
@@ -27,6 +32,9 @@ Usage:  python3 health.py [--port can0] [--ids 2 3] [-n 300] [--no-loss-check]
 """
 import argparse
 import os
+import select
+import socket
+import struct
 import sys
 import time
 
@@ -38,6 +46,10 @@ from rmd import RMDMotor
 END_TOL_DEG = 1.0        # a move counts as done within this of its target (and speed 0)
 RUNAWAY_DEG = 30.0       # stop a motor that gets this much further from its target than at start
 HOT_C = 70               # temperature warning
+DUP_CMDS = (0x90, 0x92, 0x9C)   # read-only commands whose replies differ between motors (encoder!)
+DUP_ROUNDS = 3
+DUP_WINDOW_S = 0.03      # collect replies this long after each read
+CAN_FMT = "=IB3x8s"
 
 
 class Report:
@@ -86,6 +98,54 @@ def scan(port, ids, rep):
     if not found:
         rep.warn("no motor answered (check power, wiring, bitrate 1 Mbit/s = slcand -s8)")
     return found
+
+
+def find_duplicates(port, ids, rounds=DUP_ROUNDS, window=DUP_WINDOW_S):
+    """{id: (max replies to one read, reads with 2+ replies, reads sent)} for the IDs where more
+    than one motor answers. Addressed read-only commands (0x140 + id), never a broadcast.
+    SocketCAN only (an RS485 port can't carry two replies: returns {})."""
+    if not os.path.isdir(f"/sys/class/net/{port}"):
+        return {}
+    s = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
+    s.bind((port,))
+    dups = {}
+    try:
+        for mid in ids:
+            most, multi, sent = 0, 0, 0
+            for _ in range(rounds):
+                for cmd in DUP_CMDS:
+                    while select.select([s], [], [], 0)[0]:          # drop anything older
+                        s.recv(16)
+                    s.send(struct.pack(CAN_FMT, 0x140 + mid, 8, bytes([cmd]) + bytes(7)))
+                    sent += 1
+                    n, end = 0, time.time() + window
+                    while (left := end - time.time()) > 0 and select.select([s], [], [], left)[0]:
+                        cid, _, data = struct.unpack(CAN_FMT, s.recv(16))
+                        if cid & socket.CAN_SFF_MASK == 0x240 + mid and data[0] == cmd:
+                            n += 1
+                    most = max(most, n)
+                    multi += n > 1
+            if most > 1:
+                dups[mid] = (most, multi, sent)
+    finally:
+        s.close()
+    return dups
+
+
+def check_duplicates(port, ids, rep):
+    print(f"\n== duplicate IDs ({DUP_ROUNDS} x {len(DUP_CMDS)} reads per motor, all replies counted)")
+    try:
+        dups = find_duplicates(port, ids)
+    except OSError as e:
+        rep.warn(f"duplicate check failed: {e}")
+        return {}
+    for mid, (most, multi, sent) in sorted(dups.items()):
+        rep.warn(f"motor ID {mid}: {most} motors answer (2+ replies on {multi}/{sent} reads) "
+                 f"-> give one of them another ID (init_motor.py --id {mid} --set-id N, one motor "
+                 "powered at a time); left out of the quick actions")
+    if not dups:
+        rep.ok(f"one motor per ID ({len(ids)} ID(s))")
+    return dups
 
 
 def check_motors(motors, limits, rep):
@@ -162,6 +222,7 @@ def run_checks(a, rep):
     if a.ids:
         for mid in sorted(set(a.ids) - set(found)):
             rep.warn(f"motor {mid} (from --ids) did not answer")
+    dups = check_duplicates(a.port, found, rep) if found else {}
     motors = {mid: RMDMotor(a.port, mid) for mid in found}
     angles = check_motors(motors, limits, rep) if motors else {}
     if motors and a.n > 0:
@@ -171,6 +232,10 @@ def run_checks(a, rep):
         print(f"HEALTH: {len(rep.problems)} problem(s)")
     else:
         print(f"HEALTH: OK ({len(motors)} motor(s): {sorted(motors)})")
+    for mid in dups:                     # never drive an ID that 2+ motors answer to
+        motors.pop(mid).close()
+    if dups:
+        print(f"duplicate IDs {sorted(dups)}: left out of the quick actions")
     return motors, angles, limits
 
 

@@ -12,12 +12,21 @@ The page:
       mapper     ../event_bridge/mapper.py --host 0.0.0.0                                      :8091
     with links to their pages. Copies started by hand are found too (by script + working dir, from
     /proc) and can be stopped (SIGTERM, by PID; the bridge then stops its motors).
-  - Health check: ../motor/health.py (read-only), output on the page.
+  - Health check: ../motor/health.py --scan-max 30 (read-only, IDs 1..30), output on the page.
+  - Scan bus: every ID 1..30 that answers (addressed 0x9A read, nothing moves) is added to
+    ../motor/motor_limits.json with an empty entry (no limits yet: nothing drives it until it is
+    initialised); motors already in the file are kept as they are. IDs that 2+ motors answer to
+    (health.find_duplicates) are reported and not added. Also from the shell:
+        python3 control.py --scan [--bus can0]
   - Init: ../motor/init_motor.py --auto --id <ids...> (all motors down by hand, then one after the
     other up to their top; lower limit = bottom + margin); the page has the Enter / q / Ctrl+C
     buttons the script asks for. Acceleration / deceleration of the selected motors: read or write
     (init_motor.py --show-accel / --accel --decel), optionally written during the init.
   - All to bottom: health.py --action lowest.
+  - Direction (bridge): zero (deg added to the person / hand angles) and mirror (arm sweeps the
+    other way round) in ../event_bridge/direction.json; a running bridge picks it up within ~1 s.
+    "Zero from my hand": stand in front, raise a hand, give the angle it should point to: the zero
+    is set so that it does. Only that file is written (never config.json / layout / limits).
   - LED strip (../led_strip, USB 303a:a1b2 at /dev/led_strip): set a range <start> <stop> to a
     colour, all on / off. The port is opened on the first command and kept open (reopened after an
     unplug). Animations come later.
@@ -63,6 +72,74 @@ SERVICES = {
                "help": "which CAN id / DMX light sits at which place. Don't run it with the bridge"},
 }
 SINKS = ("motors", "both", "simulator")
+SCAN_MAX_ID = 30          # health check and bus scan: IDs 1..SCAN_MAX_ID
+LIMITS_PATH = os.path.join(MOTOR_DIR, "motor_limits.json")
+DIRECTION_PATH = os.path.join(BRIDGE_DIR, "direction.json")     # read by event_bridge/detectors.py
+
+
+# --- bridge direction (zero / mirror) -------------------------------------------------------
+def load_direction():
+    d = load_json(DIRECTION_PATH, {})
+    try:
+        return {"zero_deg": float(d.get("zero_deg", 0.0)) % 360.0, "mirror": bool(d.get("mirror", False))}
+    except (TypeError, ValueError, AttributeError):
+        return {"zero_deg": 0.0, "mirror": False}
+
+
+def save_direction(zero_deg=None, mirror=None):
+    """Change zero and/or mirror in direction.json (other keys kept), atomically."""
+    d = load_json(DIRECTION_PATH, {})
+    d = d if isinstance(d, dict) else {}
+    if zero_deg is not None:
+        z = float(zero_deg)
+        if z != z or z in (float("inf"), float("-inf")):
+            raise ValueError("zero must be a number")
+        d["zero_deg"] = round(z % 360.0, 1)
+    if mirror is not None:
+        d["mirror"] = bool(mirror)
+    tmp = DIRECTION_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, DIRECTION_PATH)
+    return load_direction()
+
+
+def bridge_live():
+    """What the running bridge sees now (None if it does not answer): hands, person, direction."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{SERVICES['bridge']['port']}/api/state", timeout=1) as r:
+            s = json.load(r)
+    except (OSError, ValueError):
+        return None
+    ctx = s.get("ctx") or {}
+    on = {c["name"] for c in s.get("conditions", []) if c.get("on")}
+    hands = {}
+    for side, h in (ctx.get("hands") or {}).items():
+        if h:
+            hands[side] = {"angle": round(h["angle"], 1), "height": round(h["height"], 2),
+                           "up": f"{side}_hand_up" in on}
+    pa = ctx.get("person_angle")
+    return {"hands": hands, "person_angle": None if pa is None else round(pa, 1),
+            "direction": s.get("direction"), "camera_angle_range": s.get("camera_angle_range"),
+            "frame_age_s": s.get("frame_age_s"),
+            "motors": sorted({round(m["angle_deg"], 1) for m in s.get("motors", [])})}
+
+
+def zero_from_hand(target_deg):
+    """New zero so the raised hand (the higher one if both) points at target_deg now."""
+    live = bridge_live()
+    if live is None:
+        raise RuntimeError("the bridge is not running (or not answering on its debug port)")
+    if live.get("direction") is None:
+        raise RuntimeError("this bridge has no direction support yet: restart it")
+    up = [(h["height"], side, h) for side, h in live["hands"].items() if h["up"]]
+    if not up:
+        raise RuntimeError("no raised hand seen: stand in front of the camera and raise one hand")
+    _, side, h = max(up)
+    cur_zero = live["direction"]["zero_deg"]
+    new = save_direction(zero_deg=cur_zero + float(target_deg) - h["angle"])
+    return (f"{side} hand was at {h['angle']:.1f} deg, should be {float(target_deg) % 360:.1f}: "
+            f"zero {cur_zero:.1f} -> {new['zero_deg']:.1f} deg")
 
 
 def load_json(path, default):
@@ -279,14 +356,55 @@ class Motors:
         dpm = self.deg_per_mm()
         out = []
         for k, v in sorted(lims.items(), key=lambda kv: int(kv[0])):
-            if "lower_deg" not in v or "upper_deg" not in v:
-                continue
+            v = v or {}
+            done = "lower_deg" in v and "upper_deg" in v          # False: scanned, not initialised
             p = places.get(int(k))
-            out.append({"id": int(k), "lower": v["lower_deg"], "upper": v["upper_deg"],
-                        "range_mm": round((v["upper_deg"] - v["lower_deg"]) / dpm, 1),
+            out.append({"id": int(k), "lower": v.get("lower_deg"), "upper": v.get("upper_deg"),
+                        "range_mm": round((v["upper_deg"] - v["lower_deg"]) / dpm, 1) if done else None,
                         "place": p["id"] if p else None, "dmx": p.get("dmx") if p else None,
-                        "written_at": v.get("written_at")})
+                        "written_at": v.get("written_at"), "has_limits": done})
         return out
+
+
+def scan_bus(bus, max_id=SCAN_MAX_ID, limits_path=LIMITS_PATH):
+    """Scan IDs 1..max_id (addressed 0x9A reads, never a broadcast, nothing moves) and add every
+    motor that answers and is not in the limits file yet, with an empty entry. Runs as a job."""
+    sys.path.insert(0, MOTOR_DIR)
+    from rmd import RMDMotor
+    from init_motor import load_all_limits
+    from health import find_duplicates
+
+    ids = list(range(1, max_id + 1))
+    print(f"scanning {bus}, IDs 1..{max_id} (status reads, nothing moves)")
+    probe = RMDMotor(bus, ids[0])
+    try:
+        found = probe.scan_ids(ids)
+    finally:
+        probe.close()
+    print(f"answered: {found or 'none'}")
+    dups = find_duplicates(bus, found) if found else {}
+    for i, (most, multi, sent) in sorted(dups.items()):
+        print(f"DUPLICATE ID {i}: {most} motors answer (2+ replies on {multi}/{sent} reads): "
+              f"give one of them another ID (init_motor.py --id {i} --set-id N, one motor powered at a time)")
+    allm = load_all_limits(limits_path)               # read after the scan: nothing written meanwhile is lost
+    for i in sorted(set(dups) & set(allm)):
+        print(f"motor {i}: already in {os.path.basename(limits_path)}, its limits fit only one of the motors on it")
+    new = [i for i in found if i not in allm and i not in dups]
+    for i in sorted(set(allm) - set(found)):
+        print(f"motor {i}: in {os.path.basename(limits_path)} but did not answer (kept)")
+    if not new:
+        print(f"no new motor: {os.path.basename(limits_path)} unchanged"
+              + (f" (duplicate IDs {sorted(dups)} are not added)" if dups else ""))
+        return 1 if dups else 0
+    for i in new:
+        allm[i] = {}
+    tmp = limits_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"motors": {str(k): allm[k] for k in sorted(allm)}}, f, indent=2)
+    os.replace(tmp, limits_path)
+    print(f"added to {os.path.basename(limits_path)}: {new} (no limits yet: run Init on them)"
+          + (f"; duplicate IDs {sorted(dups)} not added" if dups else ""))
+    return 1 if dups else 0
 
 
 # --- LED strip ----------------------------------------------------------------------------
@@ -367,12 +485,15 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8070)
     ap.add_argument("--bus", default="can0")
+    ap.add_argument("--scan", action="store_true",
+                    help=f"scan IDs 1..{SCAN_MAX_ID}, add new motors to motor_limits.json, exit")
     a = ap.parse_args()
+    if a.scan:
+        sys.exit(scan_bus(a.bus))
 
     svc = Services()
     job = Job()
-    limits_path = os.path.join(MOTOR_DIR, "motor_limits.json")
-    motors = Motors(limits_path, os.path.join(BRIDGE_DIR, "config.json"),
+    motors = Motors(LIMITS_PATH, os.path.join(BRIDGE_DIR, "config.json"),
                     os.path.join(BRIDGE_DIR, "layout_target.json"), a.bus)
     leds = Leds()
 
@@ -401,8 +522,10 @@ def main():
         if path == "/api/service/stop":
             return svc.stop(b["name"])
         if path == "/api/health":
-            argv = ["health.py", "--port", a.bus, "-n", str(int(b.get("n", 100)))]
+            argv = ["health.py", "--port", a.bus, "--scan-max", str(SCAN_MAX_ID), "-n", str(int(b.get("n", 100)))]
             return start_job("health", argv)
+        if path == "/api/scan":
+            return start_job("scan bus", [os.path.join(HERE, "control.py"), "--scan", "--bus", a.bus])
         if path == "/api/init":
             ids = [int(i) for i in b["ids"]]
             if not ids:
@@ -445,6 +568,11 @@ def main():
                 raise ValueError("need 0 <= start < stop (stop exclusive)")
             rgb = leds.mod.parse_color(str(b.get("color", "off")))
             return leds.set(start, stop, rgb)
+        if path == "/api/direction":
+            d = save_direction(b.get("zero_deg"), b.get("mirror"))
+            return f"direction: zero {d['zero_deg']:.1f} deg, mirror {'on' if d['mirror'] else 'off'}"
+        if path == "/api/direction/from_hand":
+            return zero_from_hand(b["target_deg"])
         if path == "/api/job/input":
             job.send(b.get("text", "\n"))
             return "sent"
@@ -486,6 +614,9 @@ def main():
                 ids = sorted({int(m["can_id"]) for m in lay.get("motors", []) if m.get("bus", "can0") == a.bus})
                 return self._send(200, {"motors": motors.motors(), "deg_per_mm": motors.deg_per_mm(),
                                         "layout_ids": ids})
+            if path == "/api/direction":
+                return self._send(200, {"direction": load_direction(), "file": os.path.exists(DIRECTION_PATH),
+                                        "live": bridge_live() if svc.pids("bridge") else None})
             if path == "/api/log":
                 return self._send(200, {"log": svc.log(qs.get("name", ""))})
             self._send(404, {"error": "not found"})

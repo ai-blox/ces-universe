@@ -21,8 +21,14 @@ Hand height: 0 = wrist at hip level, 1 = wrist hand_full_up_torso torso lengths 
 (arm stretched up), measured in torso lengths so it does not depend on the distance to the camera.
 left / right are the person's own sides (COCO keypoints), not the image sides.
 The "main person" is the one with the largest box.
+
+Direction tuning (direction.json next to this file, written by ../control, re-read while running):
+    {"zero_deg": 0.0, "mirror": false}
+mirror swaps the image left/right inside camera_angle_range (the arm sweeps the other way round),
+then zero_deg is added to every angle (person and hands). No file = no change.
 """
 
+import json
 import os
 import sys
 import time
@@ -31,6 +37,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) 
 from hand_open import facing, openness  # noqa: E402
 
 SIDES = ("left", "right")
+DIRECTION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "direction.json")
+DIRECTION_DEFAULT = {"zero_deg": 0.0, "mirror": False}
+
+
+def load_direction(path=None):
+    """{"zero_deg", "mirror"} from direction.json; defaults for a missing / bad file or key."""
+    try:
+        with open(path or DIRECTION_FILE) as f:
+            d = json.load(f)
+        return {"zero_deg": float(d.get("zero_deg", 0.0)) % 360.0, "mirror": bool(d.get("mirror", False))}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return dict(DIRECTION_DEFAULT)
 
 
 class Debounced:
@@ -67,6 +85,7 @@ class Detector:
         self.disabled = set()      # conditions forced off (from the debug UI)
         self.raw = {}              # last raw (not debounced) value of each condition
         self.debug = {}            # what the last frame was reduced to: main person, wrists, ...
+        self.direction, self._dir_mtime, self._dir_checked = load_direction(), None, 0.0
         self.ctx = {"n_persons": 0, "person_x": None, "person_angle": None, "person_depth_m": None,
                     "smile": 0.0, "hands": {"left": None, "right": None},
                     "gesture": {"state": "down", "duration_s": None, "count": 0},
@@ -76,9 +95,24 @@ class Detector:
     def active(self):
         return {n for n, d in self.conds.items() if d.state}
 
+    def _reload_direction(self):
+        """Pick up a changed direction.json (checked at most once a second)."""
+        now = time.time()
+        if now - self._dir_checked < 1.0:
+            return
+        self._dir_checked = now
+        try:
+            mt = os.stat(DIRECTION_FILE).st_mtime
+        except OSError:
+            mt = None
+        if mt != self._dir_mtime:
+            self._dir_mtime, self.direction = mt, load_direction()
+
     def _angle(self, x):
         a0, a1 = self.c.get("camera_angle_range", [180.0, 0.0])
-        return (a0 + x * (a1 - a0)) % 360.0
+        if self.direction["mirror"]:
+            x = 1.0 - x
+        return (a0 + x * (a1 - a0) + self.direction["zero_deg"]) % 360.0
 
     def _body_scale(self, kp, box):
         """(hip_y, torso length) in pixels, with fallbacks on the box when keypoints are missing."""
@@ -160,6 +194,7 @@ class Detector:
         """Feed one /meta frame. Returns a list of (condition, 'start'|'end') transitions."""
         if d.get("stream_id", 0) != self.camera:
             return []
+        self._reload_direction()
         self.debug = {"main": None, "wrists": {}}
         c, ctx = self.c, self.ctx
         persons = [p for p in d.get("persons", []) if (p.get("score") or 0) >= c.get("min_person_score", 0.5)]

@@ -9,8 +9,9 @@ old file is backed up next to it first (layout_target.json.bak-YYYYmmdd-HHMMSS).
 
 DMX lights: every place with a motor can also get the DMX start address of the RGB light on it
 ("dmx" in layout_target.json, 3 channels r g b; "dmx_channels" for another layout). The address
-belongs to the place: it stays there when ids are swapped. "Blink" flashes that address white
-through the DMX adapter (--dmx, default /dev/dmx, see ../light_bulbs) to check which light it is;
+belongs to the place: it stays there when ids are swapped. "Blink" shows red, green, blue, then
+white at that address through the DMX adapter (--dmx, default /dev/dmx, see ../light_bulbs): which
+light it is, and whether address and channel order are right (wrong colour = wrong address/order);
 every other DMX channel is black meanwhile. Overlapping addresses are refused.
 
 Do NOT run it while bridge.py drives the motors (both would command them). Nothing moves except
@@ -167,17 +168,23 @@ class Lights:
         self.DMXPort, self.dev = DMXPort, dev
         self.lock = threading.Lock()
 
-    def blink(self, address, channels="rgb", times=3):
+    def blink(self, address, channels="rgb", on_s=0.7, off_s=0.3):
+        """Red alone, green alone, blue alone, then all (white): a wrong start address or channel
+        order shows at once (e.g. 'green' lighting red). The dimmer (d) stays full meanwhile,
+        w lights only in the white step, x stays 0. Every other DMX channel is black."""
         check_dmx(address, channels)
-        on = [255 if c in "rgbwd" else 0 for c in channels]
+        steps = [(name, [255 if c == letter or c == "d" else 0 for c in channels])
+                 for name, letter in (("red", "r"), ("green", "g"), ("blue", "b")) if letter in channels]
+        steps.append(("white", [255 if c in "rgbwd" else 0 for c in channels]))
         with self.lock, self.DMXPort(self.dev) as p:
-            for _ in range(times):
+            for _, vals in steps:
                 p.data[:] = bytes(512)
-                p.set(address, on)
-                p.hold(0.4)
+                p.set(address, vals)
+                p.hold(on_s)
                 p.data[:] = bytes(512)
-                p.hold(0.25)
-        return f"DMX {address}..{address + len(channels) - 1} blinked {times}x white"
+                p.hold(off_s)
+        return (f"DMX {address}..{address + len(channels) - 1} ({channels}): "
+                + " -> ".join(n for n, _ in steps))
 
 
 def check_dmx(address, channels):

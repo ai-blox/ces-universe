@@ -61,7 +61,9 @@
  </section>
 
  <section>
-  <h2>Init motors (limits) <span class="sp"></span><button id="initbtn" class="pri">Start init</button></h2>
+  <h2>Init motors (limits) <span class="sp"></span>
+   <button id="scanbtn" title="read-only: every ID 1..30 that answers is added to motor_limits.json">Scan bus</button>
+   <button id="initbtn" class="pri">Start init</button></h2>
   <div class="row" id="initids"></div>
   <div class="row" style="margin-top:6px">
    <button id="selall">all</button><button id="selnone">none</button>
@@ -80,7 +82,7 @@
   <p class="note">All selected motors are switched off: move them ALL by hand to the bottom, then press <b>Enter</b> below.
    Each is zeroed, then they climb one after the other until they hit the top (current or stall), set the upper limit
    <i>top margin</i> below it and roll back. The lower limit is <i>bottom margin</i> above the bottom: nothing is ever sent below it. If one fails you are asked to go on (<b>Enter</b>) or stop (<b>q</b>).
-   Ids = motor_limits.json; a new motor (run the health check to see which ids answer): <input type="number" id="iadd" min="1" max="32" style="width:56px"> <button id="iaddb">+</button></p>
+   Ids = motor_limits.json (<b>Scan bus</b> adds every motor that answers, ids 1..30; <span style="color:var(--bad)">red</span> = no limits yet); or add one by hand: <input type="number" id="iadd" min="1" max="30" style="width:56px"> <button id="iaddb">+</button></p>
  </section>
 
  <section class="wide">
@@ -90,6 +92,28 @@
    <button id="jint" class="stop" title="Ctrl+C: the script stops the motors">Ctrl+C</button>
    <button id="jclear">clear</button></h2>
   <pre id="console" style="max-height:420px;min-height:80px"></pre>
+ </section>
+
+ <section class="wide">
+  <h2>Direction (event bridge) <span class="dim" id="dirst"></span></h2>
+  <div class="row">
+   <label class="dim">zero <input type="number" id="dirzero" step="1" value="0"> °</label>
+   <button id="dirset" class="pri">Set</button>
+   <button data-nudge="-15">−15</button><button data-nudge="-5">−5</button><button data-nudge="-1">−1</button>
+   <button data-nudge="1">+1</button><button data-nudge="5">+5</button><button data-nudge="15">+15</button>
+   <label class="chk" style="margin-left:14px"><input type="checkbox" id="dirmirror"> mirror left / right</label>
+  </div>
+  <div class="row" style="margin-top:8px">
+   <span class="dim">stand in front, raise one hand; it should point at</span>
+   <input type="number" id="dirtarget" list="dirangles" step="1" value="90"> °
+   <datalist id="dirangles"></datalist>
+   <button id="dirhand" class="pri">Zero from my hand</button>
+  </div>
+  <div id="dirlive" style="margin-top:8px;font:12px ui-monospace,monospace"></div>
+  <p class="note">Saved in event_bridge/direction.json; the running bridge applies it within ~1 s (no restart).
+   <b>mirror</b>: the arm sweeps the other way round (camera seen from behind / body turned). <b>zero</b>: added to
+   every person / hand angle. <b>Zero from my hand</b> uses the raised hand the bridge sees now (the higher one if
+   both) and turns the zero so it points at the given angle (motor angles in the list).</p>
  </section>
 
  <section class="wide">
@@ -183,6 +207,7 @@ function renderJob(j){
   since=j.len;
   $("jobname").textContent=j.name?`${j.name} — ${j.running?"running":"finished (exit "+j.exit+")"}`:"";
   for(const b of ["jenter","jq","jint"]) $(b).disabled=!j.running;
+  if(j.out&&!j.running&&(j.name==="scan bus"||j.name==="init")) loadMotors().catch(()=>{});   // file changed
   if(j.name==="health"&&!j.running){
     const m=raw.match(/HEALTH: .*/g); $("hsum").innerHTML=m?`<b class="${/OK/.test(m[m.length-1])?"":"dim"}" style="color:${/OK/.test(m[m.length-1])?"var(--ok)":"var(--bad)"}">${esc(m[m.length-1])}</b> (details in the console)`:"";
   }
@@ -197,13 +222,16 @@ $("health").onclick=()=>{raw="";renderConsole();$("hsum").textContent="running�
 let initIds=new Set(), initSel=new Set();
 function renderInit(){
   $("initids").innerHTML=[...initIds].sort((a,b)=>a-b).map(i=>{const m=M.find(x=>x.id===i);
-    return `<label class="chk" title="${m?(m.place||"no place")+" · range "+m.range_mm+" mm · init "+(m.written_at||"?"):"not in motor_limits.json yet"}">`+
-      `<input type="checkbox" data-id="${i}" ${initSel.has(i)?"checked":""}>${i}${m&&m.place?` <span class="dim">${m.place}</span>`:""}</label>`;}).join("")||'<span class="dim">no motors known: add an id</span>';
+    const tip=!m?"not in motor_limits.json yet":!m.has_limits?(m.place||"no place")+" · no limits yet: run init":
+      (m.place||"no place")+" · range "+m.range_mm+" mm · init "+(m.written_at||"?");
+    return `<label class="chk" title="${tip}"${m&&m.has_limits?"":' style="color:var(--bad)"'}>`+
+      `<input type="checkbox" data-id="${i}" ${initSel.has(i)?"checked":""}>${i}${m&&m.place?` <span class="dim">${m.place}</span>`:""}</label>`;}).join("")||'<span class="dim">no motors known: Scan bus or add an id</span>';
 }
 $("initids").addEventListener("change",e=>{const i=+e.target.dataset.id;e.target.checked?initSel.add(i):initSel.delete(i);});
 $("selall").onclick=()=>{initSel=new Set(initIds);renderInit();};
 $("selnone").onclick=()=>{initSel=new Set();renderInit();};
-$("iaddb").onclick=()=>{const i=+$("iadd").value;if(i>=1&&i<=32){initIds.add(i);initSel.add(i);renderInit();}};
+$("scanbtn").onclick=()=>{raw="";renderConsole();act("/api/scan",{});};
+$("iaddb").onclick=()=>{const i=+$("iadd").value;if(i>=1&&i<=30){initIds.add(i);initSel.add(i);renderInit();}};
 $("initbtn").onclick=()=>{
   const ids=[...initSel].sort((a,b)=>a-b);
   if(!ids.length){msg("select the motors to init","err");return;}
@@ -238,6 +266,35 @@ function renderLed(l){
   $("ledset").disabled=!any;
 }
 
+// ---------- direction (bridge) ----------
+let DIR=null, dirAngles="";
+async function loadDirection(){
+  const r=await api("/api/direction"); DIR=r.direction;
+  if(document.activeElement!==$("dirzero")) $("dirzero").value=DIR.zero_deg;
+  $("dirmirror").checked=DIR.mirror;
+  $("dirst").textContent=r.file?"":"(no direction.json yet: zero 0, no mirror)";
+  const L=r.live;
+  if(!L){$("dirlive").innerHTML='<span class="dim">bridge not running: no live angles</span>';$("dirhand").disabled=true;return;}
+  const hs=["left","right"].map(s=>{const h=L.hands[s];
+    return h?`${s} hand <b style="color:${h.up?"var(--ok)":"var(--dim)"}">${h.angle.toFixed(1)}°</b>${h.up?" (up)":""}`:`${s} hand —`;}).join(" · ");
+  let ap="";
+  if(!L.direction) ap=' · <span style="color:var(--bad)">the running bridge is too old for zero/mirror: restart it</span>';
+  else if(Math.abs(L.direction.zero_deg-DIR.zero_deg)>0.05||L.direction.mirror!==DIR.mirror)
+    ap=' · <span style="color:var(--warn)">bridge not updated yet…</span>';
+  $("dirlive").innerHTML=`${hs} · person ${L.person_angle==null?"—":L.person_angle.toFixed(1)+"°"}`+
+    (L.frame_age_s!=null&&L.frame_age_s>2?` · <span style="color:var(--warn)">no camera frame for ${L.frame_age_s}s</span>`:"")+ap;
+  $("dirhand").disabled=!L.direction||!Object.values(L.hands).some(h=>h.up);
+  const opts=(L.motors||[]).map(a=>`<option value="${a}">`).join("");
+  if(opts!==dirAngles){dirAngles=opts;$("dirangles").innerHTML=opts;}
+}
+async function setDirection(b){await act("/api/direction",b);loadDirection().catch(()=>{});}
+$("dirset").onclick=()=>setDirection({zero_deg:+$("dirzero").value});
+$("dirzero").addEventListener("keydown",e=>{if(e.key==="Enter")$("dirset").onclick();});
+document.querySelectorAll("[data-nudge]").forEach(b=>b.onclick=()=>
+  setDirection({zero_deg:(DIR?DIR.zero_deg:0)+(+b.dataset.nudge)}));
+$("dirmirror").onchange=e=>setDirection({mirror:e.target.checked});
+$("dirhand").onclick=async()=>{await act("/api/direction/from_hand",{target_deg:+$("dirtarget").value});loadDirection().catch(()=>{});};
+
 // ---------- polling ----------
 let motorsSig="";
 async function loadMotors(){
@@ -253,12 +310,13 @@ async function poll(){
     renderSvc(); renderJob(S.job); renderLed(S.led);
     $("canbusy").textContent=S.can_busy?"CAN busy: "+S.can_busy:"";
     const busy=!!S.can_busy;
-    for(const id of ["health","initbtn","lowest","accread","accwrite"]) $(id).disabled=busy;
+    for(const id of ["health","scanbtn","initbtn","lowest","accread","accwrite"]) $(id).disabled=busy;
   }catch(e){$("canbusy").textContent="control server not reachable";}
 }
 let tick=0;
 setInterval(async()=>{
   tick++; await poll();
+  loadDirection().catch(()=>{});
   if(logOpen&&tick%2===0) showLog();
   if(tick%15===0) await loadMotors().catch(()=>{});
 },1000);

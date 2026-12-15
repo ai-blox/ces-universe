@@ -248,6 +248,8 @@ class Bridge:
                 "watch_objects": self.cfg["detection"].get("watch_objects", []),
                 "min_person_score": self.cfg["detection"].get("min_person_score", 0.5),
                 "hand_up_at": self.cfg["detection"].get("hand_up_at", 0.35),
+                "direction": det.direction,
+                "camera_angle_range": self.cfg["detection"].get("camera_angle_range", [180.0, 0.0]),
                 "lights": self.lights.snapshot() if self.lights else None,
             }
 
