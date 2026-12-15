@@ -38,8 +38,9 @@
        "params": {"color": [0, 0, 255], "period_s": 4.0, "tail_deg": 90, "direction": "ccw", "base": 0.0}}
     ],
     "bulbs": [
-      {"name": "hand aim", "when": "hand_up", "effect": "hand_aim",
-       "params": {"color": [255, 255, 255], "low": 0.35, "high": 0.9}}
+      {"name": "hand aim", "when": "person", "effect": "hand_aim",
+       "params": {"color": [255, 255, 255], "low": 0.35, "high": 0.9,
+                  "only_raised": false, "background": [0, 0, 60]}}
     ]
   },
 

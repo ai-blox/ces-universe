@@ -179,10 +179,12 @@ condition is on plays, none = black.
 - `strip`: `person: blue round` (effect `spin`): while a person is there, a blue head with a fading
   tail goes round the ring (`period_s`, `tail_deg`, `direction` ccw/cw, `color`). LED angles come from
   `../led_strip/led_strip.json` (`zero_index`, `direction`).
-- `bulbs`: `hand aim` (effect `hand_aim`): each raised hand lights the bulb of the ball it aims at:
-  direction = the hand's angle, ring = its height (`low` → inner ring, `high` → outer ring), like the
-  hand arrows on the debug page. Only a ball with a DMX address in `layout_target.json` (mapper.py)
-  has a bulb: if the aimed ball has none, nothing lights.
+- `bulbs`: `hand aim` (effect `hand_aim`, while a person is there): each visible hand lights the bulb
+  of the ball it aims at, raised or not (`only_raised: false`; `true` = only hands whose `*_hand_up`
+  is on): direction = the hand's angle, ring = its height (up to `low` → inner ring, `high` → outer
+  ring), like the hand arrows on the debug page. All the other bulbs glow `background` (dim blue,
+  so they stay alive; leave it out for black). Only a ball with a DMX address in `layout_target.json`
+  (mapper.py) has a bulb: if the aimed ball has none, nothing lights.
 
 Outputs: sink `simulator` / `both` → the simulator (LED ring + bulbs, via the same DMX channels);
 `motors` / `both` → the real strip (`/dev/led_strip`) and DMX adapter (`/dev/dmx`) when present.

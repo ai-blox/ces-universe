@@ -76,11 +76,14 @@ def aim_place(places, hand, p):
 
 
 def hand_aim(places, ctx, active, p):
-    """The bulb of the ball each raised hand aims at (none if that ball has no bulb mapped:
-    the caller drops places without a DMX address). p: color, low, high."""
-    out, aims = {}, {}
+    """The bulb of the ball each hand aims at (none if that ball has no bulb mapped: the caller
+    drops places without a DMX address). p: color, low, high,
+    only_raised (default true: only a hand whose <side>_hand_up is on; false: every visible hand,
+    a low hand aims at the inner ring), background (colour of all the other bulbs, default black)."""
+    bg = p.get("background")
+    out, aims = ({m["id"]: _rgb(bg) for m in places} if bg else {}), {}
     for side, hand in (ctx.get("hands") or {}).items():
-        if hand is None or f"{side}_hand_up" not in active:
+        if hand is None or (p.get("only_raised", True) and f"{side}_hand_up" not in active):
             continue
         pl = aim_place(places, hand, p)
         aims[side] = pl
@@ -209,7 +212,8 @@ class Lights:
             bulbs = {pl: c for pl, c in want.items() if pl in dmap}       # no address = no bulb: dark
         else:
             bulbs = {}
-        info["lit"] = sorted(bulbs)
+        aimed = set((info.get("aims") or {}).values())
+        info["lit"] = sorted(pl for pl in bulbs if pl in aimed) if "aims" in info else sorted(bulbs)
         with self.lock:
             if strip != self.strip or bulbs != self.bulbs:
                 self.strip, self.bulbs = strip, bulbs
