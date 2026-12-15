@@ -11,6 +11,9 @@ plays, none = that target is black:
                  "params": {"color": [255, 255, 255], "low": 0.35, "high": 0.9}}]
     }
 
+A rule may use "during": "<motor rule name>" instead of "when": it plays while that motor rule plays,
+with the motor rule's clock and params (effect motor_color: the motion as a colour wave).
+
 Strip effects give a colour per LED (from its angle, ../led_strip/led_strip.json: count, zero_index,
 direction). Bulb effects give {place: colour}. A place lights only if layout_target.json gives it a
 DMX address ("dmx", "dmx_channels", written by mapper.py, re-read when it changes); a place without
@@ -91,7 +94,28 @@ def hand_aim(places, ctx, active, p):
     return out, {"aims": aims}
 
 
-BULB_EFFECTS = {"hand_aim": hand_aim}
+def _gradient(stops, u):
+    """Colour at u (0..1) along evenly spaced colour stops."""
+    u = min(max(u, 0.0), 1.0) * (len(stops) - 1)
+    i = min(int(u), len(stops) - 2)
+    f = u - i
+    return _rgb([a + (b - a) * f for a, b in zip(stops[i], stops[i + 1])])
+
+
+def motor_color(places, ctx, active, p):
+    """Every bulb shows its ball's height in the motor effect that is playing (a rule with
+    "during": <motor rule name>, same clock and params as the motors): a colour wave in step with
+    the motion. p: colors (stops from bottom to top, default dim blue -> blue -> magenta)."""
+    import effects                                   # the motor effects (same folder)
+    mr = p["_motor_rule"]
+    fn, mp = effects.EFFECTS[mr["effect"]], mr.get("params", {})
+    stops = p.get("colors") or [[0, 0, 60], [0, 120, 255], [255, 0, 200]]
+    if len(stops) == 1:
+        stops = [BLACK, stops[0]]
+    return {m["id"]: _gradient(stops, fn(m, p["_t"], ctx, mp)) for m in places}, {}
+
+
+BULB_EFFECTS = {"hand_aim": hand_aim, "motor_color": motor_color}
 
 
 # --- DMX map from layout_target.json -------------------------------------------------------------
@@ -142,6 +166,12 @@ class Lights:
                 if r.get("effect") not in effects:
                     raise SystemExit(f"lights.{tgt} rule {r.get('name')}: unknown effect {r.get('effect')!r} "
                                      f"(have {sorted(effects)})")
+                if r.get("effect") == "motor_color" and "during" not in r:
+                    raise SystemExit(f"lights.{tgt} rule {r.get('name')}: motor_color needs \"during\": "
+                                     "<motor rule name>")
+                if "during" in r and r["during"] not in {m["name"] for m in cfg.get("rules", [])}:
+                    raise SystemExit(f"lights.{tgt} rule {r.get('name')}: \"during\" {r['during']!r} "
+                                     "is not a motor rule name")
         self.playing = {"strip": None, "bulbs": None}        # (rule name, t start)
         self.info = {}
         sys.path.insert(0, LED_DIR)
@@ -187,16 +217,21 @@ class Lights:
             threading.Thread(target=self._dmx_loop, daemon=True).start()
 
     # ---- compute (bridge loop) ----------------------------------------------------------------
-    def _pick(self, tgt, active, now):
-        r = next((r for r in self.rules[tgt] if r["when"] in active), None)
+    def _pick(self, tgt, active, now, motor_name=None):
+        """First rule of the list that plays: "during" = that motor rule is playing, else "when"
+        = that condition is on."""
+        r = next((r for r in self.rules[tgt]
+                  if (r["during"] == motor_name if "during" in r else r.get("when") in active)), None)
         name = r["name"] if r else None
         if (self.playing[tgt] or (None,))[0] != name:
             self.playing[tgt] = (name, now) if name else None
             self.log(f"LIGHTS {tgt}: {name or 'off'}")
         return r, (now - self.playing[tgt][1]) if r else 0.0
 
-    def tick(self, ctx, active, now=None):
+    def tick(self, ctx, active, now=None, motor_rule=None, motor_t=0.0):
+        """motor_rule / motor_t: the motor rule playing now and its time (for "during" rules)."""
         now = now or time.time()
+        mname = motor_rule["name"] if motor_rule else None
         r, t = self._pick("strip", active, now)
         if r:
             fn = STRIP_EFFECTS[r["effect"]]
@@ -204,11 +239,14 @@ class Lights:
             strip = [fn(a, t, ctx, p) for a in self.led_angles]
         else:
             strip = [BLACK] * len(self.led_angles)
-        r, _ = self._pick("bulbs", active, now)
+        r, _ = self._pick("bulbs", active, now, mname)
         dmap = self.dmap.get()
         info = {}
         if r:
-            want, info = BULB_EFFECTS[r["effect"]](self.places, ctx, active, r.get("params", {}))
+            p = r.get("params", {})
+            if "during" in r:
+                p = dict(p, _motor_rule=motor_rule, _t=motor_t)
+            want, info = BULB_EFFECTS[r["effect"]](self.places, ctx, active, p)
             bulbs = {pl: c for pl, c in want.items() if pl in dmap}       # no address = no bulb: dark
         else:
             bulbs = {}

@@ -179,6 +179,10 @@ condition is on plays, none = black.
 - `strip`: `person: blue round` (effect `spin`): while a person is there, a blue head with a fading
   tail goes round the ring (`period_s`, `tail_deg`, `direction` ccw/cw, `color`). LED angles come from
   `../led_strip/led_strip.json` (`zero_index`, `direction`).
+- `bulbs`: `wave colours` (effect `motor_color`, `"during": "both hands wave"`): a rule with `during`
+  plays while that MOTOR rule plays, on its clock and with its params, so every bulb shows its ball's
+  height as a colour (`colors`: stops from bottom to top, dim blue → blue → magenta): the colour wave
+  runs with the motor wave. First in the list, so it wins over `hand aim` meanwhile.
 - `bulbs`: `hand aim` (effect `hand_aim`, while a person is there): each visible hand lights the bulb
   of the ball it aims at, raised or not (`only_raised: false`; `true` = only hands whose `*_hand_up`
   is on): direction = the hand's angle, ring = its height (up to `low` → inner ring, `high` → outer

@@ -174,8 +174,6 @@ class Bridge:
             ctx = dict(self.det.ctx, active=self.det.active)
             if now - self._fps_t >= 1.0:
                 self.fps, self.n_frames, self._fps_t = self.n_frames / (now - self._fps_t), 0, now
-        if self.lights:
-            self.lights.tick(ctx, ctx["active"], now)
         name = rule["name"]
         start = t0 if t0 is not None else now
         if self.current is None or self.current[0] != name or (t0 is not None and self.current[1] != t0):
@@ -185,6 +183,8 @@ class Bridge:
                 log(f"EFFECT {rule['effect']} ({name}) restarted")
             self.current = (name, start)
         t = now - self.current[1]
+        if self.lights:                  # bulb rules with "during" follow this motor rule, same t
+            self.lights.tick(ctx, ctx["active"], now, rule, t)
         fn, params = EFFECTS[rule["effect"]], rule.get("params", {})
         step = rule.get("max_speed_mm_s", self.cfg.get("max_speed_mm_s", 250.0)) * dt
         changed, out = False, {}

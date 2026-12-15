@@ -38,6 +38,8 @@
        "params": {"color": [0, 0, 255], "period_s": 4.0, "tail_deg": 90, "direction": "ccw", "base": 0.0}}
     ],
     "bulbs": [
+      {"name": "wave colours", "during": "both hands wave", "effect": "motor_color",
+       "params": {"colors": [[0, 0, 60], [0, 120, 255], [255, 0, 200]]}},
       {"name": "hand aim", "when": "person", "effect": "hand_aim",
        "params": {"color": [255, 255, 255], "low": 0.35, "high": 0.9,
                   "only_raised": false, "background": [0, 0, 60]}}
