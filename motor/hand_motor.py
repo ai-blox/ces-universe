@@ -26,7 +26,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))           # ../hand_open.py
 from hand_open import events, facing, openness      # noqa: E402
-from init_motor import LIMITS_FILE, get_limits      # noqa: E402
+from init_motor import get_limits, limits_file      # noqa: E402
 from limited_motor import DEFAULT_SPEED_KP, GUARD_DEG, LimitedMotor, set_speed_kp   # noqa: E402
 
 
@@ -98,7 +98,8 @@ def main():
     ap.add_argument("--url", default="http://192.168.7.137:8080")
     ap.add_argument("--port", default="can0", help="can0 (SocketCAN) or /dev/ttyUSB0 (RS485)")
     ap.add_argument("--id", type=int, default=None, help="motor ID (default: the only motor in the limits file)")
-    ap.add_argument("--limits", default=LIMITS_FILE, help="limits JSON written by init_motor.py")
+    ap.add_argument("--limits", default=None,
+                    help="limits JSON written by init_motor.py (default: the one of --port)")
     ap.add_argument("--speed-kp", type=float, default=DEFAULT_SPEED_KP,
                     help="speed-loop KP written to motor RAM for this run (default 0 = motor's flash value)")
     ap.add_argument("--speed", type=int, default=720, help="max motor speed, dps")
@@ -117,6 +118,7 @@ def main():
     ap.add_argument("--recover-speed", type=int, default=180, help="speed of the move back to 0 deg, dps")
     ap.add_argument("--dry-run", action="store_true", help="do not talk to the motor")
     a = ap.parse_args()
+    a.limits = a.limits or limits_file(a.port)
 
     try:
         mid, lim = get_limits(a.id, a.limits)

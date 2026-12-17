@@ -70,7 +70,8 @@ class MotorSink:
     """Real motors. Height mm above min_length_mm -> lower_deg (from motor_limits.json) + mm x
     deg_per_mm (360 / (cm_per_turn x 10), default 4 cm per turn = 9 deg/mm), capped at
     max_length_mm (= the ring length, see apply_layer_lengths) and at upper_deg. So a motor never
-    travels more than its ring length. Each send() is one 0xA4 position command per motor (no waiting).
+    travels more than its ring length. Each send() is one 0xA4 position command per motor, all
+    sent at once on every bus (rmd.can_batch).
 
     Smooth tracking: the motors' position acceleration is 60000 dps/s, so sending "where it should
     be now" at full speed every tick makes the motor jump there and stop -> 20 Hz stop-and-go
@@ -80,11 +81,13 @@ class MotorSink:
     continuously and only really stops when the target stops. Speed capped at max_speed_mm_s.
 
     Safety (every move goes through ../motor/limited_motor.py LimitedMotor):
-    - Only motors whose CAN id is in motor_limits.json AND whose bus is in `buses` (config, default
-      ["can0"]: the bus the limits were measured on) are touched. For any other place no CAN frame
-      is ever sent (no motor object is even created). A (bus, id) listed on two places is not driven.
+    - Only motors whose bus is in `buses` (config, default ["can0"]) AND whose CAN id has complete
+      limits in THAT bus's limits file are touched (../motor/init_motor.limits_file: can0 ->
+      motor_limits.json, canN -> motor_limits_canN.json; IDs repeat from bus to bus; config
+      "limits" overrides the can0 file only). For any other place no CAN frame is ever sent (no
+      motor object is even created). A (bus, id) listed on two places is not driven.
     - Each driven motor gets a LimitedMotor with lower = lower_deg and upper = min(upper_deg,
-      lower + ring length): every command is clamped to that range by LimitedMotor.go_abs before it
+      lower + ring length): every command is clamped to that range by LimitedMotor.clamp before it
       is sent, so an order above the limit aims for the limit only.
     - A motor that does not answer at start is not driven. Every `check_s` the angle is read.
       A motor found past a limit by more than GUARD_DEG (overshoot at high speed, a push) but by
@@ -112,13 +115,21 @@ class MotorSink:
 
     def __init__(self, s, motors):
         sys.path.insert(0, MOTOR_DIR)
-        from rmd import RMDMotor
+        from rmd import RMDMotor, can_batch
         from limited_motor import LimitedMotor
-        self.RMDMotor = RMDMotor
-        limits_path = s.get("limits") or os.path.join(MOTOR_DIR, "motor_limits.json")
-        with open(limits_path) as f:
-            limits = json.load(f)["motors"]
+        from init_motor import limits_file
+        self.RMDMotor, self.can_batch = RMDMotor, can_batch
         limit_buses = list(s.get("buses", ["can0"]))
+        limits = {}              # bus -> {str(id): entry}, from that bus's own file
+        for bus in limit_buses:
+            path = s.get("limits") if s.get("limits") and bus == "can0" else limits_file(bus)
+            try:
+                with open(path) as f:
+                    limits[bus] = json.load(f)["motors"]
+            except (OSError, ValueError, KeyError) as e:
+                limits[bus] = {}
+                print(f"[motors] bus {bus}: no limits read from {path} ({e}) -> its motors are not driven",
+                      flush=True)
         cm_per_turn = float(s.get("cm_per_turn", 4.0))
         # what may be driven: in the limits file, on a limits bus, listed once
         uses = collections.Counter((m.get("bus", "can0"), int(m["can_id"])) for m in motors)
@@ -133,6 +144,7 @@ class MotorSink:
         self.recover_deg = float(s.get("recover_deg", 360.0))
         self.recover_dps = int(s.get("recover_dps", 360))
         self.brake_dps_s = float(s.get("brake_dps_s", 8000))
+        self.timeout_s = float(s.get("timeout_s", 0.02))
         deg_per_mm = 360.0 / (cm_per_turn * 10.0)
         self.buses = {}
         self.drive = {}          # layout id -> dict(lm, m, lower, upper, top, mm0, mm1, dps, last, errors)
@@ -142,9 +154,9 @@ class MotorSink:
             if bus not in limit_buses:
                 other_bus.append(f"{m['id']}={bus}/{cid}")
                 continue
-            lim = limits.get(str(cid))
-            if not lim:
-                no_lim.append(f"{m['id']}={cid}")
+            lim = limits[bus].get(str(cid))
+            if not lim or "lower_deg" not in lim or "upper_deg" not in lim:
+                no_lim.append(f"{m['id']}={bus}/{cid}")
                 continue
             if uses[(bus, cid)] > 1:
                 print(f"[motors] {m['id']}: {bus}/{cid} is on {uses[(bus, cid)]} places in the layout "
@@ -154,7 +166,7 @@ class MotorSink:
                 continue
             if bus not in self.buses:
                 try:
-                    self.buses[bus] = RMDMotor(bus, timeout=float(s.get("timeout_s", 0.02)))
+                    self.buses[bus] = RMDMotor(bus, timeout=self.timeout_s)
                 except OSError as e:
                     bad_buses.add(bus)
                     print(f"[motors] bus {bus}: cannot open ({e}) -> its motors are not driven", flush=True)
@@ -212,8 +224,8 @@ class MotorSink:
                   f"({self._mm(d, a):.0f} mm), max {d['dps']} dps, brakes at {brake:.0f} dps/s "
                   f"(motor dec {dec:.0f})", flush=True)
         if no_lim:
-            print(f"[motors] {len(no_lim)} places with an id not in {limits_path}: never contacted "
-                  f"(no CAN frame): {' '.join(no_lim)}", flush=True)
+            print(f"[motors] {len(no_lim)} places without complete limits in their bus's limits file: "
+                  f"never contacted (no CAN frame): {' '.join(no_lim)}", flush=True)
         if other_bus:
             print(f"[motors] {len(other_bus)} places on a bus other than {'/'.join(limit_buses)} "
                   f"(config motors.buses): never contacted: {' '.join(other_bus)}", flush=True)
@@ -236,9 +248,9 @@ class MotorSink:
               f"{d['lower']:.2f}..{d['upper']:.2f} -> recovering to {tgt:.2f} at {self.recover_dps} dps",
               flush=True)
 
-    def _recovering(self, mid, d, now):
-        """One tick of a recovery. True while it is still going on (no normal command then)."""
-        a = d["m"].read_multi_turn_angle()
+    def _recovering(self, mid, d, now, a):
+        """One tick of a recovery, a = the angle just read. True while it is still going on (no
+        normal command then)."""
         d["angle"], d["checked"], d["est"] = a, now, a
         if self._outside(d["lower"], d["upper"], a) <= self.GUARD_DEG:
             d["recover"] = None
@@ -262,32 +274,50 @@ class MotorSink:
         print(f"[motors] {mid} (CAN {d['m'].id}): {why} -> stopped{'' if ok else ' (NOT confirmed!)'}, "
               f"no longer driven", flush=True)
 
+    def _error(self, mid, d, e):
+        d["errors"] += 1
+        if d["errors"] in (1, 10) or d["errors"] % 100 == 0:
+            print(f"[motors] {mid} (CAN {d['m'].id}): {e} (x{d['errors']})", flush=True)
+
     def send(self, positions):
+        """One tick, batched (rmd.can_batch): all angle reads of every bus at once, then all
+        commands at once. Waiting for each reply in turn took ~2.5 ms per motor: with 47 motors
+        on two buses a tick took ~120 ms instead of 25 (the whole bridge then lagged)."""
         now = time.time()
-        for mid, mm in positions.items():
-            d = self.drive.get(mid)
-            if d is None or not math.isfinite(mm):
+        todo = {mid: (d, mm) for mid, mm in positions.items()
+                if (d := self.drive.get(mid)) is not None and math.isfinite(mm)}
+        # 1. safety reads: motors recovering (every tick) or due for their check_s check
+        reads = [mid for mid, (d, _) in todo.items()
+                 if d["recover"] is not None or now - d["checked"] >= self.check_s]
+        got = self._batch([(todo[mid][0], self.RMDMotor.READ_MULTI_TURN) for mid in reads])
+        for mid in reads:
+            d = todo[mid][0]
+            r = got[(d["m"].can, d["m"].id)]
+            if r is None:
+                self._error(mid, d, "no reply to the angle read")
+                del todo[mid]
                 continue
+            a = self.RMDMotor.multi_turn_of(r)
             try:
                 if d["recover"] is not None:
-                    if self._recovering(mid, d, now):
-                        continue                              # still coming back (or dropped)
-                elif now - d["checked"] >= self.check_s:      # checked even while the motor is still
-                    a = d["m"].read_multi_turn_angle()
-                    d["angle"], d["checked"] = a, now      # safety check only: est is NOT reset
-                    out = self._outside(d["lower"], d["upper"], a)
-                    if out > self.recover_deg:
-                        self._drop(mid, f"angle {a:.2f} is {out:.0f} deg outside the limits "
-                                        f"(> recover_deg {self.recover_deg:g}: position not trusted)")
-                        continue
-                    if out > self.GUARD_DEG:
-                        self._start_recovery(mid, d, a, now)
-                        continue
+                    if self._recovering(mid, d, now, a):
+                        del todo[mid]                         # still coming back (or dropped)
+                    continue
+                d["angle"], d["checked"] = a, now          # safety check only: est is NOT reset
+                out = self._outside(d["lower"], d["upper"], a)
+                if out > self.recover_deg:
+                    self._drop(mid, f"angle {a:.2f} is {out:.0f} deg outside the limits "
+                                    f"(> recover_deg {self.recover_deg:g}: position not trusted)")
+                    del todo[mid]
+                elif out > self.GUARD_DEG:
+                    self._start_recovery(mid, d, a, now)
+                    del todo[mid]
             except (TimeoutError, IOError) as e:
-                d["errors"] += 1
-                if d["errors"] in (1, 10) or d["errors"] % 100 == 0:
-                    print(f"[motors] {mid} (CAN {d['m'].id}): {e} (x{d['errors']})", flush=True)
-                continue
+                self._error(mid, d, e)
+                del todo[mid]
+        # 2. position commands
+        cmds = []                                            # (mid, d, cmd, spd) to send
+        for mid, (d, mm) in todo.items():
             deg = d["lower"] + (min(max(mm, d["mm0"]), d["mm1"]) - d["mm0"]) * d["deg_per_mm"]
             deg = min(max(deg, d["lower"]), d["top"])
             dt = now - d["t"] if d["t"] else 0.0
@@ -314,18 +344,26 @@ class MotorSink:
             left = (d["est"] - d["lower"]) if cmd < d["est"] else (d["top"] - d["est"])
             spd = min(spd, math.sqrt(2.0 * d["brake"] * max(left, 0.0)))
             spd = int(min(max(spd, self.min_dps), d["dps"]))
-            try:
-                if (cmd, spd) != d["last"]:
-                    # through LimitedMotor: clamped to lower..top (prints if it ever has to clamp)
-                    cmd = d["lm"].go_abs(cmd, spd, wait=False)
-                    d["last"] = (cmd, spd)
+            if (cmd, spd) == d["last"]:
+                d["cmd"], d["spd"] = cmd, spd
+                continue
+            # through LimitedMotor: clamped to lower..top (prints if it ever has to clamp)
+            cmds.append((mid, d, d["lm"].clamp(cmd), spd))
+        got = self._batch([(d, self.RMDMotor.move_absolute_payload(cmd, spd)) for _, d, cmd, spd in cmds])
+        for mid, d, cmd, spd in cmds:
+            if got[(d["m"].can, d["m"].id)] is None:
+                d["last"] = None                       # resend next tick
+                self._error(mid, d, "no reply to the position command")
+            else:
+                d["last"] = (cmd, spd)
                 d["cmd"], d["spd"] = cmd, spd
                 d["errors"] = 0
-            except (TimeoutError, IOError) as e:
-                d["errors"] += 1
-                d["last"] = None                       # resend next tick
-                if d["errors"] in (1, 10) or d["errors"] % 100 == 0:
-                    print(f"[motors] {mid} (CAN {d['m'].id}): {e} (x{d['errors']})", flush=True)
+
+    def _batch(self, reqs):
+        """[(drive entry, payload)] -> {(bus, motor id): reply or None}, all buses at once."""
+        if not reqs:
+            return {}
+        return self.can_batch([(d["m"].can, d["m"].id, p) for d, p in reqs], timeout=self.timeout_s)
 
     def close(self):
         for mid, d in list(self.drive.items()):

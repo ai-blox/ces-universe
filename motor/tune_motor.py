@@ -30,7 +30,7 @@ import statistics as stt
 import sys
 import time
 
-from init_motor import LIMITS_FILE, get_limits
+from init_motor import get_limits, limits_file
 from rmd import RMDMotor
 
 GAINS = {"cur_kp": 1, "cur_ki": 2, "spd_kp": 4, "spd_ki": 5, "pos_kp": 7, "pos_ki": 8, "pos_kd": 9}
@@ -207,7 +207,8 @@ def main():
     ap.add_argument("--port", default="can0", help="can0 (SocketCAN) or /dev/ttyUSB0 (RS485)")
     ap.add_argument("--baud", type=int, default=115200, help="RS485 baud rate")
     ap.add_argument("--id", type=int, default=None, help="motor ID (default: the only motor in the limits file)")
-    ap.add_argument("--limits", default=LIMITS_FILE, help="limits JSON written by init_motor.py")
+    ap.add_argument("--limits", default=None,
+                    help="limits JSON written by init_motor.py (default: the one of --port)")
     ap.add_argument("--set", action="append", metavar="NAME=VALUE", help="write a gain to RAM (repeatable)")
     ap.add_argument("--test", action="store_true", help="measure smoothness with the current gains")
     ap.add_argument("--optimize", action="store_true", help="sweep --param and pick the best stable value")
@@ -219,6 +220,7 @@ def main():
     ap.add_argument("--save", action="store_true", help="write the resulting gains to flash (ROM)")
     ap.add_argument("--yes", action="store_true", help="don't ask before saving after --optimize")
     a = ap.parse_args()
+    a.limits = a.limits or limits_file(a.port)
 
     try:
         mid, lim = get_limits(a.id, a.limits)

@@ -60,7 +60,7 @@
 <main>
  <div>
   <section>
-   <h2>Available motors <span class="dim">ids in motor_limits.json · drag one onto its place</span></h2>
+   <h2>Available motors <span class="dim">ids in each bus's limits file (can0: motor_limits.json, can1: motor_limits_can1.json) · drag one onto its place</span></h2>
    <div id="chipbox"><div class="chips" id="chips"></div></div>
   </section>
   <section>
@@ -134,10 +134,12 @@ let dirty=false, busy=false;
 let rot=0; try{rot=+localStorage.getItem("mapper_rot")||0}catch(e){}
 
 const K=(bus,id)=>bus+"/"+id;
-const hasLim=a=>!!(a&&D.buses.includes(a.bus)&&D.limits[String(a.can_id)]);
+// D.limits: bus -> {id: entry}, each bus has its own limits file (IDs repeat from bus to bus)
+const limOf=a=>a&&D.limits[a.bus]?D.limits[a.bus][String(a.can_id)]:null;
+const hasLim=a=>{const l=limOf(a);return !!(a&&D.buses.includes(a.bus)&&l&&"lower_deg" in l&&"upper_deg" in l);};
 const placeOf=(bus,id)=>D.slots.find(s=>asg[s.id]&&asg[s.id].bus===bus&&asg[s.id].can_id===id)||null;
 const slotById=id=>D.slots.find(s=>s.id===id);
-const limitIds=()=>Object.keys(D.limits).map(Number).sort((x,y)=>x-y);
+const limitIds=bus=>Object.keys(D.limits[bus]||{}).map(Number).sort((x,y)=>x-y);
 
 function msg(t,cls=""){const e=$("msg");e.textContent=t;e.className=cls;}
 async function api(path,body){
@@ -172,7 +174,7 @@ async function load(){
   setDirty(n>0); render();
   $("blink").title=D.dmx?`red, green, blue, then white at this address on ${D.dmx_port} (all other DMX channels black)`:`no DMX adapter (${D.dmx_port})`;
   msg(`${D.layout.length} places from the file, ${Object.values(lamp).filter(Boolean).length} lights`+(n?`, ${n} prefilled with the default ids (not saved yet)`:"")+
-      `. Motors with limits: ${limitIds().join(" ")||"none"}`);
+      `. Motors in the limits files: `+D.buses.map(b=>`${b} ${limitIds(b).join(" ")||"none"}`).join(" · "));
 }
 
 // ---------- drawing ----------
@@ -224,13 +226,13 @@ function renderSide(){
   $("blink").disabled=!D.dmx||busy;
   $("wig").disabled=!s||!D.can||busy||!hasLim(a);
   let c="";
-  for(const bus of D.buses) for(const id of limitIds()){
+  for(const bus of D.buses) for(const id of limitIds(bus)){
     const p=placeOf(bus,id), ans=answers?(answers.has(K(bus,id))?'<span class="ans">✓ </span>':'<span class="noans">✗ </span>'):"";
     const cur=a&&a.bus===bus&&a.can_id===id;
     c+=`<span class="chip${p?"":" free"}${cur?" cur":""}" data-bus="${bus}" data-id="${id}" title="drag ${K(bus,id)} onto its place">`+
        `<b>${D.buses.length>1?bus+"/":""}${id}</b>${ans}${p?"@ "+p.id:"not placed"}</span>`;
   }
-  $("chips").innerHTML=c||'<span class="dim">motor_limits.json has no motors</span>';
+  $("chips").innerHTML=c||'<span class="dim">the limits files have no motors (control page: Scan bus)</span>';
 }
 
 // ---------- editing ----------

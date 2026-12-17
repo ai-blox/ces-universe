@@ -3,26 +3,36 @@
 
     python3 control.py                      # http://192.168.7.137:8070/  (binds 0.0.0.0)
     python3 control.py --port 8070 --host 0.0.0.0
+    python3 control.py --bus can0               # only one bus (default: --bus can0 can1)
+
+CAN buses (--bus, default can0 can1, names fixed by /etc/udev/can-names.sh, see ../motor/can):
+each bus has its own limits file (../motor/init_motor.limits_file: can0 -> motor_limits.json,
+canN -> motor_limits_canN.json), because the motor IDs repeat from bus to bus. Motors are named
+bus/id (can1/4). Health, scan, all to bottom and the mapper take every bus; init and the
+acceleration run on one bus at a time (init_motor.py --port <bus>). The bridge drives the buses
+of its config (motors.buses).
 
 The page:
   - Services: start / stop / status / log of
       ai         pose_json_stream.py in the Voyager container (systemd unit axelera-autostart)  :8080
       simulator  ../motor-simulator/server.py --bind 0.0.0.0                                 :8000
       bridge     ../event_bridge/bridge.py --sink <motors|both|simulator> --ui-host 0.0.0.0 :8090
-      mapper     ../event_bridge/mapper.py --host 0.0.0.0                                      :8091
+      mapper     ../event_bridge/mapper.py --host 0.0.0.0 --bus <buses>                        :8091
     with links to their pages. Copies started by hand are found too (by script + working dir, from
     /proc) and can be stopped (SIGTERM, by PID; the bridge then stops its motors).
-  - Health check: ../motor/health.py --scan-max 30 (read-only, IDs 1..30), output on the page.
-  - Scan bus: every ID 1..30 that answers (addressed 0x9A read, nothing moves) is added to
-    ../motor/motor_limits.json with an empty entry (no limits yet: nothing drives it until it is
-    initialised); motors already in the file are kept as they are. IDs that 2+ motors answer to
-    (health.find_duplicates) are reported and not added. Also from the shell:
-        python3 control.py --scan [--bus can0]
-  - Init: ../motor/init_motor.py --auto --id <ids...> (all motors down by hand, then one after the
+  - Health check: ../motor/health.py --port <buses> --scan-max 30 (read-only, IDs 1..30 on every
+    bus), output on the page.
+  - Scan buses: on every bus, each ID 1..30 that answers (addressed 0x9A read, nothing moves) is
+    added to that bus's limits file with an empty entry (no limits yet: nothing drives it until it
+    is initialised); motors already in the file are kept as they are (the file is re-read and only
+    added to). IDs that 2+ motors answer to (health.find_duplicates) are reported and not added.
+    A missing interface is skipped. Also from the shell:
+        python3 control.py --scan [--bus can0 can1]
+  - Init: ../motor/init_motor.py --port <bus> --auto --id <ids...> (all motors down by hand, then one after the
     other up to their top; lower limit = bottom + margin); the page has the Enter / q / Ctrl+C
     buttons the script asks for. Acceleration / deceleration of the selected motors: read or write
     (init_motor.py --show-accel / --accel --decel), optionally written during the init.
-  - All to bottom: health.py --action lowest.
+  - All to bottom: health.py --port <buses> --action lowest (all buses together).
   - Direction (bridge): zero (deg added to the person / hand angles) and mirror (arm sweeps the
     other way round) in ../event_bridge/direction.json; a running bridge picks it up within ~1 s.
     "Zero from my hand": stand in front, raise a hand, give the angle it should point to: the zero
@@ -73,7 +83,9 @@ SERVICES = {
 }
 SINKS = ("motors", "both", "simulator")
 SCAN_MAX_ID = 30          # health check and bus scan: IDs 1..SCAN_MAX_ID
-LIMITS_PATH = os.path.join(MOTOR_DIR, "motor_limits.json")
+BUSES = ["can0", "can1"]  # default --bus: fixed names from /etc/udev/can-names.sh (motor/can)
+sys.path.insert(0, MOTOR_DIR)
+from init_motor import limits_file   # noqa: E402  (one limits file per bus: can0 -> motor_limits.json)
 DIRECTION_PATH = os.path.join(BRIDGE_DIR, "direction.json")     # read by event_bridge/detectors.py
 
 
@@ -298,7 +310,7 @@ class Job:
     def __init__(self):
         self.p = None
         self.name = None
-        self.out = ""
+        self.buf = (0, "")        # (chars dropped, the last OUT_MAX chars): offsets never shrink
         self.started = None
         self.lock = threading.Lock()
 
@@ -309,7 +321,8 @@ class Job:
         with self.lock:
             if self.running():
                 raise RuntimeError(f"job '{self.name}' is still running")
-            self.name, self.out, self.started = name, f"$ {' '.join(argv[2:])}\n", time.time()
+            self.name, self.started = name, time.time()
+            self.buf = (0, f"$ {' '.join(argv[2:])}\n")
             self.p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.STDOUT, start_new_session=True)
             threading.Thread(target=self._read, args=(self.p,), daemon=True).start()
@@ -319,9 +332,17 @@ class Job:
             b = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(1)
             if not b:
                 break
-            self.out = (self.out + b.decode(errors="replace"))[-200000:]
+            self._add(b.decode(errors="replace"))
         p.wait()
-        self.out += f"\n[exit code {p.returncode}]\n"
+        self._add(f"\n[exit code {p.returncode}]\n")
+
+    OUT_MAX = 200000
+
+    def _add(self, text):
+        cut, out = self.buf
+        out += text
+        drop = max(0, len(out) - self.OUT_MAX)
+        self.buf = (cut + drop, out[drop:])       # one assignment: state() never sees half of it
 
     def send(self, text):
         if not self.running():
@@ -334,46 +355,70 @@ class Job:
             os.killpg(self.p.pid, signal.SIGINT)        # = Ctrl+C: the scripts stop the motors
 
     def state(self, since=0):
+        cut, out = self.buf                     # one snapshot (the reader thread appends)
+        ok = cut <= since <= cut + len(out)     # else the page missed text or has an old job: resend
         return {"name": self.name, "running": self.running(),
                 "exit": None if self.p is None or self.running() else self.p.returncode,
-                "len": len(self.out), "out": self.out[since:] if since <= len(self.out) else self.out,
-                "reset": since > len(self.out)}
+                "len": cut + len(out), "out": out[since - cut:] if ok else out,
+                "reset": not ok}
 
 
-# --- motors of motor_limits.json (for the init list) -------------------------------------
+# --- motors of the limits files (for the init list) ----------------------------------------
 class Motors:
-    def __init__(self, limits_path, cfg_path, layout_path, bus="can0"):
-        self.limits_path, self.cfg_path, self.layout_path, self.bus = limits_path, cfg_path, layout_path, bus
+    """Every bus has its own limits file (limits_file: can0 -> motor_limits.json, canN ->
+    motor_limits_canN.json): the motor IDs repeat from bus to bus."""
+
+    def __init__(self, cfg_path, layout_path, buses):
+        self.cfg_path, self.layout_path, self.buses = cfg_path, layout_path, buses
 
     def deg_per_mm(self):
         cpt = float(load_json(self.cfg_path, {}).get("motors", {}).get("cm_per_turn", 4.0))
         return 360.0 / (cpt * 10.0)
 
     def motors(self):
-        lims = load_json(self.limits_path, {"motors": {}}).get("motors", {})
-        places = {int(m["can_id"]): m for m in load_json(self.layout_path, {"motors": []}).get("motors", [])
-                  if m.get("bus", "can0") == self.bus}
+        places = {(m.get("bus", "can0"), int(m["can_id"])): m
+                  for m in load_json(self.layout_path, {"motors": []}).get("motors", [])}
         dpm = self.deg_per_mm()
         out = []
-        for k, v in sorted(lims.items(), key=lambda kv: int(kv[0])):
-            v = v or {}
-            done = "lower_deg" in v and "upper_deg" in v          # False: scanned, not initialised
-            p = places.get(int(k))
-            out.append({"id": int(k), "lower": v.get("lower_deg"), "upper": v.get("upper_deg"),
-                        "range_mm": round((v["upper_deg"] - v["lower_deg"]) / dpm, 1) if done else None,
-                        "place": p["id"] if p else None, "dmx": p.get("dmx") if p else None,
-                        "written_at": v.get("written_at"), "has_limits": done})
+        for bus in self.buses:
+            lims = load_json(limits_file(bus), {"motors": {}}).get("motors", {})
+            for k, v in sorted(lims.items(), key=lambda kv: int(kv[0])):
+                v = v or {}
+                done = "lower_deg" in v and "upper_deg" in v      # False: scanned, not initialised
+                p = places.get((bus, int(k)))
+                out.append({"key": f"{bus}/{int(k)}", "bus": bus, "id": int(k),
+                            "lower": v.get("lower_deg"), "upper": v.get("upper_deg"),
+                            "range_mm": round((v["upper_deg"] - v["lower_deg"]) / dpm, 1) if done else None,
+                            "place": p["id"] if p else None, "dmx": p.get("dmx") if p else None,
+                            "written_at": v.get("written_at"), "has_limits": done})
         return out
 
 
-def scan_bus(bus, max_id=SCAN_MAX_ID, limits_path=LIMITS_PATH):
-    """Scan IDs 1..max_id (addressed 0x9A reads, never a broadcast, nothing moves) and add every
-    motor that answers and is not in the limits file yet, with an empty entry. Runs as a job."""
-    sys.path.insert(0, MOTOR_DIR)
+def scan_buses(buses, max_id=SCAN_MAX_ID):
+    """scan_bus on every bus; a missing interface is reported and skipped. Runs as a job."""
+    code = 0
+    for bus in buses:
+        print(f"\n== {bus} -> {os.path.basename(limits_file(bus))}")
+        if not os.path.isdir(f"/sys/class/net/{bus}"):
+            print(f"{bus}: no such interface (adapter unplugged?): skipped")
+            code = 1
+            continue
+        try:
+            code = max(code, scan_bus(bus, max_id))
+        except OSError as e:
+            print(f"{bus}: cannot scan ({e}): skipped")
+            code = 1
+    return code
+
+
+def scan_bus(bus, max_id=SCAN_MAX_ID, limits_path=None):
+    """Scan IDs 1..max_id of ONE bus (addressed 0x9A reads, never a broadcast, nothing moves) and
+    add every motor that answers and is not in that bus's limits file yet, with an empty entry."""
     from rmd import RMDMotor
     from init_motor import load_all_limits
     from health import find_duplicates
 
+    limits_path = limits_path or limits_file(bus)
     ids = list(range(1, max_id + 1))
     print(f"scanning {bus}, IDs 1..{max_id} (status reads, nothing moves)")
     probe = RMDMotor(bus, ids[0])
@@ -384,8 +429,9 @@ def scan_bus(bus, max_id=SCAN_MAX_ID, limits_path=LIMITS_PATH):
     print(f"answered: {found or 'none'}")
     dups = find_duplicates(bus, found) if found else {}
     for i, (most, multi, sent) in sorted(dups.items()):
-        print(f"DUPLICATE ID {i}: {most} motors answer (2+ replies on {multi}/{sent} reads): "
-              f"give one of them another ID (init_motor.py --id {i} --set-id N, one motor powered at a time)")
+        print(f"DUPLICATE ID {bus}/{i}: {most} motors answer (2+ replies on {multi}/{sent} reads): "
+              f"give one of them another ID (init_motor.py --port {bus} --id {i} --set-id N, "
+              "one motor powered at a time)")
     allm = load_all_limits(limits_path)               # read after the scan: nothing written meanwhile is lost
     for i in sorted(set(dups) & set(allm)):
         print(f"motor {i}: already in {os.path.basename(limits_path)}, its limits fit only one of the motors on it")
@@ -484,18 +530,39 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8070)
-    ap.add_argument("--bus", default="can0")
+    ap.add_argument("--bus", nargs="+", default=BUSES, metavar="BUS",
+                    help=f"CAN buses (default {' '.join(BUSES)}): health, scan, all to bottom, mapper "
+                         "use all of them; init / acceleration one bus at a time")
     ap.add_argument("--scan", action="store_true",
-                    help=f"scan IDs 1..{SCAN_MAX_ID}, add new motors to motor_limits.json, exit")
+                    help=f"scan IDs 1..{SCAN_MAX_ID} on every --bus, add new motors to that bus's "
+                         "limits file, exit")
     a = ap.parse_args()
+    a.bus = list(dict.fromkeys(a.bus))
     if a.scan:
-        sys.exit(scan_bus(a.bus))
+        sys.exit(scan_buses(a.bus))
 
     svc = Services()
     job = Job()
-    motors = Motors(LIMITS_PATH, os.path.join(BRIDGE_DIR, "config.json"),
-                    os.path.join(BRIDGE_DIR, "layout_target.json"), a.bus)
+    SERVICES["mapper"]["args"] = SERVICES["mapper"]["args"] + ["--bus"] + a.bus
+    motors = Motors(os.path.join(BRIDGE_DIR, "config.json"), os.path.join(BRIDGE_DIR, "layout_target.json"),
+                    a.bus)
     leds = Leds()
+
+    def one_bus(b):
+        """(bus, [ids]) of the selected motors ("can1/4" keys): init_motor.py drives one bus."""
+        sel = {}
+        for key in b.get("motors") or []:
+            bus, _, mid = str(key).partition("/")
+            if bus not in a.bus or not mid.isdigit():
+                raise ValueError(f"bad motor {key!r} (bus/id, buses {' '.join(a.bus)})")
+            sel.setdefault(bus, []).append(int(mid))
+        if not sel:
+            raise ValueError("select at least one motor")
+        if len(sel) > 1:
+            raise ValueError(f"motors of {' and '.join(sel)} selected: init / acceleration run on one "
+                             "bus at a time")
+        (bus, ids), = sel.items()
+        return bus, sorted(set(ids))
 
     def can_busy(for_job=False):
         """Why the motors can't be driven from here now (None = free)."""
@@ -522,15 +589,13 @@ def main():
         if path == "/api/service/stop":
             return svc.stop(b["name"])
         if path == "/api/health":
-            argv = ["health.py", "--port", a.bus, "--scan-max", str(SCAN_MAX_ID), "-n", str(int(b.get("n", 100)))]
+            argv = ["health.py", "--port", *a.bus, "--scan-max", str(SCAN_MAX_ID), "-n", str(int(b.get("n", 100)))]
             return start_job("health", argv)
         if path == "/api/scan":
-            return start_job("scan bus", [os.path.join(HERE, "control.py"), "--scan", "--bus", a.bus])
+            return start_job("scan bus", [os.path.join(HERE, "control.py"), "--scan", "--bus", *a.bus])
         if path == "/api/init":
-            ids = [int(i) for i in b["ids"]]
-            if not ids:
-                raise ValueError("select at least one motor")
-            argv = ["init_motor.py", "--port", a.bus, "--auto", "--id"] + [str(i) for i in ids]
+            bus, ids = one_bus(b)
+            argv = ["init_motor.py", "--port", bus, "--auto", "--id"] + [str(i) for i in ids]
             if b.get("set_accel"):
                 argv += ["--accel", str(float(b["accel"])), "--decel", str(float(b["decel"]))]
             for k in ("speed", "max_current", "backoff", "rollback", "bottom_margin"):
@@ -538,10 +603,8 @@ def main():
                     argv += ["--" + k.replace("_", "-"), str(float(b[k]))]
             return start_job("init", argv)
         if path == "/api/accel":
-            ids = [int(i) for i in b["ids"]]
-            if not ids:
-                raise ValueError("select at least one motor")
-            argv = ["init_motor.py", "--port", a.bus, "--id"] + [str(i) for i in ids]
+            bus, ids = one_bus(b)
+            argv = ["init_motor.py", "--port", bus, "--id"] + [str(i) for i in ids]
             if b.get("write"):
                 for k in ("accel", "decel"):
                     v = float(b[k])
@@ -551,7 +614,7 @@ def main():
                 return start_job("set acceleration", argv)
             return start_job("read acceleration", argv + ["--show-accel"])
         if path == "/api/lowest":
-            argv = ["health.py", "--port", a.bus, "--no-loss-check", "--action", "lowest", "--yes",
+            argv = ["health.py", "--port", *a.bus, "--no-loss-check", "--action", "lowest", "--yes",
                     "--speed", str(float(b.get("speed", 5)))]
             return start_job("all to bottom", argv)
         if path == "/api/led":
@@ -605,15 +668,17 @@ def main():
                     return self._send(200, f.read(), "text/html; charset=utf-8")
             if path == "/api/status":
                 return self._send(200, {"services": svc.status(), "job": job.state(int(qs.get("since", 0))),
-                                        "can_busy": can_busy(), "bus": a.bus,
+                                        "can_busy": can_busy(), "buses": a.bus,
+                                        "present": [x for x in a.bus if os.path.isdir(f"/sys/class/net/{x}")],
                                         "meta": {k: {x: v[x] for x in ("title", "port", "help")}
                                                  for k, v in SERVICES.items()}, "sinks": SINKS,
                                         "bridge_args": svc.args.get("bridge"), "led": leds.status()})
             if path == "/api/motors":
                 lay = load_json(os.path.join(BRIDGE_DIR, "layout_target.json"), {"motors": []})
-                ids = sorted({int(m["can_id"]) for m in lay.get("motors", []) if m.get("bus", "can0") == a.bus})
+                keys = sorted({f"{m.get('bus', 'can0')}/{int(m['can_id'])}" for m in lay.get("motors", [])
+                               if m.get("bus", "can0") in a.bus})
                 return self._send(200, {"motors": motors.motors(), "deg_per_mm": motors.deg_per_mm(),
-                                        "layout_ids": ids})
+                                        "layout_keys": keys, "buses": a.bus})
             if path == "/api/direction":
                 return self._send(200, {"direction": load_direction(), "file": os.path.exists(DIRECTION_PATH),
                                         "live": bridge_live() if svc.pids("bridge") else None})

@@ -5,6 +5,8 @@ CAN frame: standard ID 0x140+ID (reply 0x240+ID), the same 8 data bytes; byte 0 
 Pass port="can0" (any name starting with "can"/"vcan"/"slcan") to use SocketCAN.
 Verified on this unit: ID 1, RS485 115200 baud, CAN 1 Mbit/s, model "L4015-2".
 """
+import collections
+import errno
 import select
 import socket
 import struct
@@ -36,9 +38,12 @@ class Status:
     error_code: int
 
 
+CAN_FMT = "=IB3x8s"     # struct can_frame: id, length, 8 data bytes
+
+
 class _CanBus:
     """Minimal SocketCAN transport (standard library only)."""
-    FMT = "=IB3x8s"
+    FMT = CAN_FMT
 
     def __init__(self, ifname: str, timeout: float):
         self.timeout = timeout
@@ -47,6 +52,9 @@ class _CanBus:
         # only reply frames 0x240..0x27F and the 0x300 ID-setting reply
         self.sock.setsockopt(socket.SOL_CAN_RAW, socket.CAN_RAW_FILTER,
                              struct.pack("=IIII", 0x240, 0x7C0, 0x300, 0x7FF))
+
+    def fileno(self):
+        return self.sock.fileno()       # select() on the bus (can_batch)
 
     def drain(self):
         while select.select([self.sock], [], [], 0)[0]:
@@ -69,6 +77,61 @@ class _CanBus:
 
     def close(self):
         self.sock.close()
+
+
+def can_batch(requests, timeout=0.02, window=8):
+    """Many CAN exchanges at once, without waiting for each reply before the next request.
+
+    requests: list of (bus, motor_id, payload) where bus is a _CanBus (RMDMotor.can); at most ONE
+    request per (bus, motor_id) (a reply is matched by its motor and command byte). Up to `window`
+    requests per bus are in flight (the adapter's TX queue is short); all buses run together.
+    Each request gets `timeout` s from when it is sent, one try (no retry).
+    Returns {(bus, motor_id): 8 reply bytes, or None (no reply / send error)}.
+    ~0.3 ms per motor instead of one full round trip (~2.5 ms) each."""
+    out, queue, flight, seen = {}, {}, {}, set()   # flight: bus -> {motor_id: (cmd byte, deadline)}
+    for bus, mid, payload in requests:
+        payload = bytes(payload).ljust(8, b"\x00")
+        if (bus, mid) in seen:
+            raise ValueError(f"can_batch: two requests for motor {mid} on one bus")
+        seen.add((bus, mid))
+        queue.setdefault(bus, collections.deque()).append((mid, payload))
+        flight.setdefault(bus, {})
+    for bus in queue:
+        bus.drain()                       # late replies of an earlier tick
+    while any(queue.values()) or any(flight.values()):
+        now = time.time()
+        for bus, q in queue.items():
+            while q and len(flight[bus]) < window:
+                mid, payload = q[0]
+                try:
+                    bus.send(0x140 + mid, payload)
+                except OSError as e:
+                    if e.errno == errno.ENOBUFS and flight[bus]:
+                        break             # TX queue full: send it after some replies came back
+                    q.popleft()
+                    out[(bus, mid)] = None
+                    continue
+                q.popleft()
+                flight[bus][mid] = (payload[0], now + timeout)
+        waiting = [b for b, f in flight.items() if f]
+        if not waiting:
+            continue
+        end = min(dl for f in flight.values() for _, dl in f.values())
+        for bus in select.select(waiting, [], [], max(0.0, end - time.time()))[0]:
+            cid, n, data = struct.unpack(CAN_FMT, bus.sock.recv(16))
+            mid = (cid & socket.CAN_SFF_MASK) - 0x240
+            want = flight[bus].get(mid)
+            if want and n == 8 and data[0] == want[0]:
+                out[(bus, mid)] = data[:8]
+                del flight[bus][mid]
+            else:
+                RMDMotor.stale_replies += 1
+        now = time.time()
+        for bus, f in flight.items():
+            for mid in [m for m, (_, dl) in f.items() if dl <= now]:
+                out[(bus, mid)] = None
+                del f[mid]
+    return out
 
 
 class RMDMotor:
@@ -175,9 +238,16 @@ class RMDMotor:
     def read_state(self) -> State:
         return self._state(self.transact([0x9C]))
 
+    READ_MULTI_TURN = bytes([0x92])
+
+    @staticmethod
+    def multi_turn_of(reply: bytes) -> float:
+        """The angle (deg) in a 0x92 reply."""
+        return struct.unpack("<i", reply[4:8])[0] / 100.0
+
     def read_multi_turn_angle(self) -> float:
         """Accumulated angle in degrees."""
-        return struct.unpack("<i", self.transact([0x92])[4:8])[0] / 100.0
+        return self.multi_turn_of(self.transact(self.READ_MULTI_TURN))
 
     def read_single_turn_angle(self) -> float:
         """Angle within one turn, 0..360 degrees."""
@@ -303,10 +373,13 @@ class RMDMotor:
     def set_speed(self, dps: float) -> State:
         return self._state(self.transact(b"\xA2\x00\x00\x00" + struct.pack("<i", round(dps * 100))))
 
+    @staticmethod
+    def move_absolute_payload(deg: float, max_speed_dps: int) -> bytes:
+        return b"\xA4\x00" + struct.pack("<H", max_speed_dps) + struct.pack("<i", round(deg * 100))
+
     def move_absolute(self, deg: float, max_speed_dps: int = 90) -> State:
         """Move to a multi-turn absolute angle (degrees)."""
-        return self._state(self.transact(
-            b"\xA4\x00" + struct.pack("<H", max_speed_dps) + struct.pack("<i", round(deg * 100))))
+        return self._state(self.transact(self.move_absolute_payload(deg, max_speed_dps)))
 
     def move_relative(self, deg: float, max_speed_dps: int = 90) -> State:
         """Move by an increment from the current position (degrees)."""

@@ -41,7 +41,7 @@ import random
 import sys
 import time
 
-from init_motor import LIMITS_FILE, get_limits
+from init_motor import get_limits, limits_file
 from limited_motor import LimitedMotor
 from rmd import RMDMotor
 
@@ -140,7 +140,8 @@ def main():
     ap.add_argument("--baud", type=int, default=115200, help="RS485 baud rate")
     ap.add_argument("--ids", "--id", dest="ids", type=int, nargs="+", default=None, metavar="ID",
                     help="motor IDs to move together (default: the only motor in the limits file)")
-    ap.add_argument("--limits", default=LIMITS_FILE, help="limits JSON written by init_motor.py")
+    ap.add_argument("--limits", default=None,
+                    help="limits JSON written by init_motor.py (default: the one of --port)")
     ap.add_argument("--cm-per-turn", type=float, default=4.0, help="cm of travel per 360 deg")
     ap.add_argument("--min-speed", type=float, default=10.0, help="lowest random speed, cm/s")
     ap.add_argument("--max-speed", type=float, default=65.0, help="highest random speed, cm/s")
@@ -161,6 +162,7 @@ def main():
     ap.add_argument("--dwell", type=float, default=10.0, help="sweep: seconds per frequency")
     ap.add_argument("--report", type=float, default=1.0, help="oscillation mode: print every N s")
     a = ap.parse_args()
+    a.limits = a.limits or limits_file(a.port)
 
     if a.frequency is not None:
         try:

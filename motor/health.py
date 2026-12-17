@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""health: one-shot health check of the motor CAN bus, then optional quick actions.
+"""health: one-shot health check of the motor CAN bus(es), then optional quick actions.
+
+Several buses: --port can0 can1. Each bus is checked in turn against its own limits file
+(init_motor.limits_file: can0 -> motor_limits.json, canN -> motor_limits_canN.json: the IDs
+repeat from bus to bus); motors are named bus/ID (can1/2). The quick actions take all of them.
 
 Checks (read-only, nothing moves):
   1. bus      the CAN interface exists and can be opened
@@ -27,8 +31,10 @@ Quick actions (menu after the report, or --action to run one without the menu):
 
 Exit code: 0 all OK, 1 warnings/problems found, 2 bus could not be opened.
 
-Usage:  python3 health.py [--port can0] [--ids 2 3] [-n 300] [--no-loss-check]
-        python3 health.py --action lowest [--speed 10] [--margin 0] [--yes]
+Exit code 2 only if NO bus could be opened (a missing second bus is a warning).
+
+Usage:  python3 health.py [--port can0 [can1]] [--ids 2 3] [-n 300] [--no-loss-check]
+        python3 health.py --port can0 can1 --action lowest [--speed 10] [--margin 0] [--yes]
 """
 import argparse
 import os
@@ -39,7 +45,7 @@ import sys
 import time
 
 import can_check
-from init_motor import LIMITS_FILE, load_all_limits
+from init_motor import limits_file, load_all_limits
 from limited_motor import GUARD_DEG
 from rmd import RMDMotor
 
@@ -50,6 +56,11 @@ DUP_CMDS = (0x90, 0x92, 0x9C)   # read-only commands whose replies differ betwee
 DUP_ROUNDS = 3
 DUP_WINDOW_S = 0.03      # collect replies this long after each read
 CAN_FMT = "=IB3x8s"
+
+
+def lbl(key):
+    """(bus, id) -> 'can0/2'."""
+    return f"{key[0]}/{key[1]}"
 
 
 class Report:
@@ -71,8 +82,8 @@ def check_bus(port, rep):
     print(f"\n== bus {port}")
     sysdir = f"/sys/class/net/{port}"
     if not os.path.isdir(sysdir):
-        rep.warn(f"interface {port} does not exist (slcand running? "
-                 f"`slcand -o -c -s8 /dev/ttyACM0 {port}; ip link set {port} up`)")
+        rep.warn(f"interface {port} does not exist (adapter unplugged? names come from "
+                 "/etc/udev/can-names.sh: `ip -br link show type can`)")
         return False
     try:
         with open(f"{sysdir}/operstate") as f:
@@ -140,28 +151,29 @@ def check_duplicates(port, ids, rep):
         rep.warn(f"duplicate check failed: {e}")
         return {}
     for mid, (most, multi, sent) in sorted(dups.items()):
-        rep.warn(f"motor ID {mid}: {most} motors answer (2+ replies on {multi}/{sent} reads) "
-                 f"-> give one of them another ID (init_motor.py --id {mid} --set-id N, one motor "
+        rep.warn(f"motor ID {port}/{mid}: {most} motors answer (2+ replies on {multi}/{sent} reads) "
+                 f"-> give one of them another ID (init_motor.py --port {port} --id {mid} --set-id N, one motor "
                  "powered at a time); left out of the quick actions")
     if not dups:
         rep.ok(f"one motor per ID ({len(ids)} ID(s))")
     return dups
 
 
-def check_motors(motors, limits, rep):
-    """motors: {id: RMDMotor}. Returns {id: angle or None}."""
+def check_motors(bus, motors, limits, lpath, rep):
+    """One bus. motors: {id: RMDMotor}, limits: {id: entry} of lpath. Returns {id: angle or None}."""
     angles = {}
+    lname = os.path.basename(lpath)
     for mid, m in motors.items():
         try:
             model = m.read_model()
             st = m.read_status()
             ang = m.read_multi_turn_angle()
         except (TimeoutError, IOError) as e:
-            rep.warn(f"motor {mid}: found in scan but reads fail ({e})")
+            rep.warn(f"motor {bus}/{mid}: found in scan but reads fail ({e})")
             angles[mid] = None
             continue
         angles[mid] = ang
-        line = (f"motor {mid}: {model}, {st.temperature_c} C, {st.voltage_v:.1f} V, "
+        line = (f"motor {bus}/{mid}: {model}, {st.temperature_c} C, {st.voltage_v:.1f} V, "
                 f"error 0x{st.error_code:04X}, angle {ang:.2f} deg")
         lim = limits.get(mid)
         if lim and "lower_deg" in lim and "upper_deg" in lim:
@@ -174,8 +186,8 @@ def check_motors(motors, limits, rep):
         if st.temperature_c >= HOT_C:
             bad.append(f"hot ({st.temperature_c} C)")
         if not lim or "lower_deg" not in lim or "upper_deg" not in lim:
-            bad.append(f"no complete limits in {os.path.basename(LIMITS_FILE)} "
-                       f"(run init_motor.py --id {mid})")
+            bad.append(f"no complete limits in {lname} "
+                       f"(run init_motor.py --port {bus} --id {mid})")
         elif not lo - GUARD_DEG <= ang <= hi + GUARD_DEG:
             off = ang - hi if ang > hi else ang - lo
             bad.append(f"OUTSIDE its limits by {off:+.2f} deg (counter reset? re-zero needed?)")
@@ -189,12 +201,12 @@ def check_motors(motors, limits, rep):
         else:
             rep.ok(line)
     for mid in sorted(set(limits) - set(motors)):
-        rep.warn(f"motor {mid} is in {os.path.basename(LIMITS_FILE)} but did not answer")
+        rep.warn(f"motor {bus}/{mid} is in {lname} but did not answer")
     return angles
 
 
 def check_loss(port, ids, n, rep):
-    print(f"\n== CAN loss ({n} single-try reads per motor, can_check)")
+    print(f"\n== CAN loss on {port} ({n} single-try reads per motor, can_check)")
     try:
         res = can_check.measure(port, ids, n)
     except OSError as e:
@@ -203,47 +215,59 @@ def check_loss(port, ids, n, rep):
     can_check.report(res, n, indent="  ")
     lost = {mid: st["lost"] for mid, st in res["stats"].items() if st["lost"]}
     if lost:
-        rep.warn("lost replies: " + ", ".join(f"motor {m} {k}/{n}" for m, k in lost.items()))
+        rep.warn(f"lost replies on {port}: " + ", ".join(f"motor {m} {k}/{n}" for m, k in lost.items()))
     else:
-        rep.ok("no lost replies")
+        rep.ok(f"no lost replies on {port}")
     if res["other"]:
-        rep.warn("foreign frames on the bus: " +
+        rep.warn(f"foreign frames on {port}: " +
                  ", ".join(f"0x{c:03X} x{k}" for c, k in sorted(res["other"].items())) +
                  (" (0x300 = broadcast flood, power-cycle the motors)" if 0x300 in res["other"] else ""))
 
 
 def run_checks(a, rep):
-    """Returns ({id: RMDMotor}, {id: angle}, limits). Caller closes the motors."""
-    limits = load_all_limits(a.limits)
-    if not check_bus(a.port, rep):
-        return None, {}, limits
-    ids = a.ids or list(range(1, a.scan_max + 1))
-    found = scan(a.port, ids, rep)
-    if a.ids:
-        for mid in sorted(set(a.ids) - set(found)):
-            rep.warn(f"motor {mid} (from --ids) did not answer")
-    dups = check_duplicates(a.port, found, rep) if found else {}
-    motors = {mid: RMDMotor(a.port, mid) for mid in found}
-    angles = check_motors(motors, limits, rep) if motors else {}
-    if motors and a.n > 0:
-        check_loss(a.port, sorted(motors), a.n, rep)
+    """Every bus of --port in turn. Returns ({(bus, id): RMDMotor}, {(bus, id): angle},
+    {(bus, id): limits entry}); motors is None if no bus could be opened. Caller closes them."""
+    motors, angles, limits, found_all, dups_all, opened = {}, {}, {}, {}, [], 0
+    for bus in a.port:
+        lpath = a.limits or limits_file(bus)
+        lims = load_all_limits(lpath)
+        limits.update({(bus, mid): v for mid, v in lims.items()})
+        if not check_bus(bus, rep):
+            continue
+        opened += 1
+        ids = a.ids or list(range(1, a.scan_max + 1))
+        found = scan(bus, ids, rep)
+        found_all[bus] = found
+        if a.ids:
+            for mid in sorted(set(a.ids) - set(found)):
+                rep.warn(f"motor {bus}/{mid} (from --ids) did not answer")
+        dups = check_duplicates(bus, found, rep) if found else {}
+        bm = {mid: RMDMotor(bus, mid) for mid in found}
+        ang = check_motors(bus, bm, lims, lpath, rep) if bm or lims else {}
+        if bm and a.n > 0:
+            check_loss(bus, sorted(bm), a.n, rep)
+        for mid in dups:                 # never drive an ID that 2+ motors answer to
+            bm.pop(mid).close()
+            dups_all.append((bus, mid))
+        motors.update({(bus, mid): m for mid, m in bm.items()})
+        angles.update({(bus, mid): v for mid, v in ang.items()})
     print()
+    seen = ", ".join(f"{bus} {ids}" for bus, ids in found_all.items())
+    n = sum(len(v) for v in found_all.values())
     if rep.problems:
-        print(f"HEALTH: {len(rep.problems)} problem(s)")
+        print(f"HEALTH: {len(rep.problems)} problem(s) ({n} motor(s): {seen or 'none'})")
     else:
-        print(f"HEALTH: OK ({len(motors)} motor(s): {sorted(motors)})")
-    for mid in dups:                     # never drive an ID that 2+ motors answer to
-        motors.pop(mid).close()
-    if dups:
-        print(f"duplicate IDs {sorted(dups)}: left out of the quick actions")
-    return motors, angles, limits
+        print(f"HEALTH: OK ({n} motor(s): {seen})")
+    if dups_all:
+        print(f"duplicate IDs {', '.join(map(lbl, dups_all))}: left out of the quick actions")
+    return (motors if opened else None), angles, limits
 
 
 # --- quick actions -------------------------------------------------------------------
 def stop_all(motors):
-    for mid, m in motors.items():
+    for k, m in motors.items():
         if not m.safe_stop():
-            print(f"  WARNING: motor {mid}: stop NOT confirmed - cut its power if it still moves")
+            print(f"  WARNING: motor {lbl(k)}: stop NOT confirmed - cut its power if it still moves")
 
 
 def action_stop(motors, a, **_):
@@ -256,24 +280,25 @@ def action_lowest(motors, a, limits, **_):
     dps = max(1, min(65535, round(a.speed * deg_per_cm)))
     plan = {}
     print(f"\n== lowest: to lower limit + {a.margin:g} cm at {a.speed:g} cm/s ({dps} dps)")
-    for mid, m in motors.items():
-        lim = limits.get(mid) or {}
+    for k, m in motors.items():
+        lim = limits.get(k) or {}
         if "lower_deg" not in lim or "upper_deg" not in lim:
-            print(f"  motor {mid}: SKIPPED, no limits in {os.path.basename(LIMITS_FILE)}")
+            print(f"  motor {lbl(k)}: SKIPPED, no limits in "
+                  f"{os.path.basename(a.limits or limits_file(k[0]))}")
             continue
         lo, hi = lim["lower_deg"], lim["upper_deg"]
         try:
             ang = m.read_multi_turn_angle()      # fresh read right before moving
         except (TimeoutError, IOError) as e:
-            print(f"  motor {mid}: SKIPPED, cannot read its angle ({e})")
+            print(f"  motor {lbl(k)}: SKIPPED, cannot read its angle ({e})")
             continue
         if not lo - GUARD_DEG <= ang <= hi + GUARD_DEG:
-            print(f"  motor {mid}: SKIPPED, at {ang:.2f} deg = OUTSIDE {lo:.2f} .. {hi:.2f} "
+            print(f"  motor {lbl(k)}: SKIPPED, at {ang:.2f} deg = OUTSIDE {lo:.2f} .. {hi:.2f} "
                   "(use limited_motor.py 'reset' after checking why)")
             continue
         tgt = min(max(lo + a.margin * deg_per_cm, lo), hi)
-        plan[mid] = (ang, tgt)
-        print(f"  motor {mid}: {ang:.2f} -> {tgt:.2f} deg ({(tgt - ang) / deg_per_cm:+.2f} cm)")
+        plan[k] = (ang, tgt)
+        print(f"  motor {lbl(k)}: {ang:.2f} -> {tgt:.2f} deg ({(tgt - ang) / deg_per_cm:+.2f} cm)")
     if not plan:
         print("  nothing to move")
         return
@@ -284,15 +309,15 @@ def action_lowest(motors, a, limits, **_):
 
     pending = dict(plan)
     try:
-        for mid, (_, tgt) in plan.items():
-            motors[mid].move_absolute(tgt, dps)
+        for k, (_, tgt) in plan.items():
+            motors[k].move_absolute(tgt, dps)
         longest = max(abs(t - s) for s, t in plan.values())
         deadline = time.time() + 5 + 3 * longest / dps
-        still = {mid: 0 for mid in plan}
+        still = {k: 0 for k in plan}
         while pending and time.time() < deadline:
-            for mid in list(pending):
-                start, tgt = pending[mid]
-                m = motors[mid]
+            for k in list(pending):
+                start, tgt = pending[k]
+                m = motors[k]
                 try:
                     ang = m.read_multi_turn_angle()
                     spd = m.read_state().speed_dps
@@ -300,25 +325,26 @@ def action_lowest(motors, a, limits, **_):
                     continue                     # lost reply: try again next round
                 if abs(tgt - ang) > abs(tgt - start) + RUNAWAY_DEG:
                     m.safe_stop()
-                    print(f"  motor {mid}: RUNAWAY at {ang:.2f} deg (target {tgt:.2f}), stopped")
-                    del pending[mid]
+                    print(f"  motor {lbl(k)}: RUNAWAY at {ang:.2f} deg (target {tgt:.2f}), stopped")
+                    del pending[k]
                     continue
                 if abs(ang - tgt) <= END_TOL_DEG and spd == 0:
-                    still[mid] += 1
-                    if still[mid] >= 2:
-                        print(f"  motor {mid}: at {ang:.2f} deg")
-                        del pending[mid]
+                    still[k] += 1
+                    if still[k] >= 2:
+                        print(f"  motor {lbl(k)}: at {ang:.2f} deg")
+                        del pending[k]
                 else:
-                    still[mid] = 0
+                    still[k] = 0
             time.sleep(0.01)
         if pending:
-            print(f"  TIMEOUT: motors {sorted(pending)} not at their target, stopping them")
-            stop_all({mid: motors[mid] for mid in pending})
+            print(f"  TIMEOUT: motors {', '.join(lbl(k) for k in sorted(pending))} not at their target, "
+                  "stopping them")
+            stop_all({k: motors[k] for k in pending})
     except KeyboardInterrupt:
         stop_all(motors)
         print("\n  interrupted: all motors stopped")
         return
-    stop_all({mid: motors[mid] for mid in plan})     # hold where they are
+    stop_all({k: motors[k] for k in plan})           # hold where they are
     print("  done, motors holding")
 
 
@@ -361,11 +387,14 @@ def menu(a, motors, limits):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", default="can0")
+    ap.add_argument("--port", nargs="+", default=["can0"], metavar="BUS",
+                    help="CAN bus(es) to check, e.g. --port can0 can1 (default can0)")
     ap.add_argument("--ids", type=int, nargs="+", default=None, metavar="ID",
-                    help="only check these IDs (default: scan 1..--scan-max)")
+                    help="only check these IDs, on every bus (default: scan 1..--scan-max)")
     ap.add_argument("--scan-max", type=int, default=32, help="highest ID to scan (default 32)")
-    ap.add_argument("--limits", default=LIMITS_FILE, help="limits JSON (default motor_limits.json)")
+    ap.add_argument("--limits", default=None,
+                    help="limits JSON, only with one --port (default: the bus's own file, "
+                         "can0 -> motor_limits.json, canN -> motor_limits_canN.json)")
     ap.add_argument("-n", type=int, default=300,
                     help="CAN loss check: reads per motor (default 300, 0 = skip)")
     ap.add_argument("--no-loss-check", action="store_const", const=0, dest="n",
@@ -380,6 +409,9 @@ def main():
     a = ap.parse_args()
     if a.speed <= 0 or a.margin < 0:
         sys.exit("need --speed > 0 and --margin >= 0")
+    if a.limits and len(a.port) > 1:
+        sys.exit("--limits only with one --port (each bus has its own limits file)")
+    a.port = list(dict.fromkeys(a.port))             # same bus twice = once
 
     rep = Report()
     motors, _, limits = run_checks(a, rep)

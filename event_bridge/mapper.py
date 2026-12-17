@@ -2,7 +2,8 @@
 """mapper: web page to map the real motors (bus + CAN id) onto their places on the rings.
 
 The physical motors are not wired in ring order, so this tells the bridge which CAN id sits at
-which place. The available motors are the ids in ../motor/motor_limits.json; every place is
+which place. The available motors are the ids in each bus's limits file (../motor: can0 ->
+motor_limits.json, canN -> motor_limits_canN.json: IDs repeat from bus to bus); every place is
 prefilled with an id (the file, else the simulator's default numbering). Click a place, type the id
 of the motor really there (an id used elsewhere is swapped), Wiggle to check, Save. It writes the layout the bridge uses with --sink motors / both (layout_target.json); the
 old file is backed up next to it first (layout_target.json.bak-YYYYmmdd-HHMMSS).
@@ -15,8 +16,8 @@ light it is, and whether address and channel order are right (wrong colour = wro
 every other DMX channel is black meanwhile. Overlapping addresses are refused.
 
 Do NOT run it while bridge.py drives the motors (both would command them). Nothing moves except
-on "Wiggle". Wiggle reads the angle first and refuses if the motor has no limits in
-../motor/motor_limits.json or is outside them; it moves `--jog-mm` (default 10 mm, toward the
+on "Wiggle". Wiggle reads the angle first and refuses if the motor has no limits in its bus's
+limits file or is outside them; it moves `--jog-mm` (default 10 mm, toward the
 middle of the range), comes back, and always ends with stop. Only addressed frames, no broadcast.
 
     python3 mapper.py                         # on the target, http://127.0.0.1:8091/
@@ -61,16 +62,17 @@ def load_json(path, default=None):
 class Motors:
     """CAN access for scan / wiggle / stop. One lock: one CAN operation at a time."""
 
-    def __init__(self, limits_path, deg_per_mm, timeout=0.05):
+    def __init__(self, limits_for, deg_per_mm, timeout=0.05):
         sys.path.insert(0, MOTOR_DIR)
         from rmd import RMDMotor
         self.RMDMotor = RMDMotor
-        self.limits_path, self.deg_per_mm, self.timeout = limits_path, deg_per_mm, timeout
+        self.limits_for, self.deg_per_mm, self.timeout = limits_for, deg_per_mm, timeout
         self.buses = {}
         self.lock = threading.Lock()
 
-    def limits(self):
-        return load_json(self.limits_path, {"motors": {}}).get("motors", {})
+    def limits(self, bus):
+        """{str(id): entry} of that bus's own limits file (IDs repeat from bus to bus)."""
+        return load_json(self.limits_for(bus), {"motors": {}}).get("motors", {})
 
     def _motor(self, bus, cid):
         if bus not in self.buses:
@@ -82,7 +84,7 @@ class Motors:
     def scan(self, bus):
         with self.lock:
             found = self._motor(bus, 1).scan_ids()
-            lims = self.limits()
+            lims = self.limits(bus)
             out = []
             for cid in found:
                 m = self._motor(bus, cid)
@@ -92,8 +94,8 @@ class Motors:
                     item["angle"] = round(m.read_multi_turn_angle(), 2)
                 except (TimeoutError, IOError) as e:
                     item["status"] = f"no angle ({e})"
-                if not lim:
-                    item["status"] = "no limits (run motor/init_motor.py --auto)"
+                if not lim or "lower_deg" not in lim or "upper_deg" not in lim:
+                    item["status"] = f"no limits (run motor/init_motor.py --port {bus} --auto)"
                 else:
                     item["lower"], item["upper"] = float(lim["lower_deg"]), float(lim["upper_deg"])
                     if item["angle"] is not None and not (item["lower"] - GUARD_DEG <= item["angle"]
@@ -121,9 +123,9 @@ class Motors:
     def wiggle(self, bus, cid, mm):
         mm = min(max(float(mm), 1.0), JOG_MAX_MM)
         with self.lock:
-            lim = self.limits().get(str(cid))
-            if not lim:
-                raise RuntimeError(f"motor {cid}: no limits in {self.limits_path}")
+            lim = self.limits(bus).get(str(cid))
+            if not lim or "lower_deg" not in lim or "upper_deg" not in lim:
+                raise RuntimeError(f"motor {bus}/{cid}: no limits in {self.limits_for(bus)}")
             lower, upper = float(lim["lower_deg"]), float(lim["upper_deg"])
             m = self._motor(bus, cid)
             a = m.read_multi_turn_angle()
@@ -247,7 +249,9 @@ def main():
                     help="all places (rings / angles), default the simulator's motors.json")
     ap.add_argument("--config", default=os.path.join(HERE, "config.json"),
                     help="bridge config: layer_length_mm, motors.cm_per_turn")
-    ap.add_argument("--limits", default=os.path.join(MOTOR_DIR, "motor_limits.json"))
+    ap.add_argument("--limits", default=None,
+                    help="can0 limits file (default motor_limits.json; every other bus canN always "
+                         "uses motor_limits_canN.json)")
     ap.add_argument("--bus", nargs="+", default=["can0"], help="CAN buses to scan (default can0)")
     ap.add_argument("--jog-mm", type=float, default=10.0, help=f"wiggle size (max {JOG_MAX_MM:g})")
     ap.add_argument("--no-can", action="store_true", help="no motors: edit the file only")
@@ -261,7 +265,16 @@ def main():
     layer_len = cfg.get("layer_length_mm", {})
     deg_per_mm = 360.0 / (float(cfg.get("motors", {}).get("cm_per_turn", 4.0)) * 10.0)
     slots = load_json(a.slots)["motors"]
-    motors = None if a.no_can else Motors(a.limits, deg_per_mm)
+    sys.path.insert(0, MOTOR_DIR)
+    from init_motor import limits_file
+
+    def limits_for(bus):
+        return a.limits if a.limits and bus == "can0" else limits_file(bus)
+
+    def bus_limits(bus):
+        return load_json(limits_for(bus), {"motors": {}}).get("motors", {})
+
+    motors = None if a.no_can else Motors(limits_for, deg_per_mm)
     lights = None
     if not a.no_dmx:
         if os.path.exists(a.dmx):
@@ -272,7 +285,7 @@ def main():
 
     def data():
         old = load_json(a.layout, {"motors": []})
-        lims = motors.limits() if motors else load_json(a.limits, {"motors": {}}).get("motors", {})
+        lims = {bus: bus_limits(bus) for bus in a.bus}            # bus -> {str(id): entry}
         # default = the simulator's numbering (bus / can_id per place), used to prefill free places
         return {"slots": [{k: s[k] for k in ("id", "layer", "angle_deg", "radius_mm")}
                           | {"def_bus": s.get("bus", "can0"), "def_id": s.get("can_id")} for s in slots],

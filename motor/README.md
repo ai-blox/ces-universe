@@ -15,7 +15,27 @@ work over RS485 (`--port /dev/ttyUSB0`). Protocol: `Motor Motion Protocol V4.2-2
 
 ## 1. Bring the CAN bus online
 
-On the target, as root:
+**Now (two gs_usb / candleLight adapters `1d50:606f`):** nothing to do. udev names them by serial
+number and sets 1 Mbit/s at every plug-in / boot (`can/90-can.rules` + `can/can-names.sh`,
+installed as `/etc/udev/rules.d/90-can.rules` and `/etc/udev/can-names.sh`):
+
+| serial | interface |
+|---|---|
+| `0038003A4730510220353346` | `can0` |
+| `003300435550530F20303731` | `can1` |
+
+**One limits file per bus** (the motor IDs repeat: can0 and can1 both have IDs 2..25):
+`can0` → `motor_limits.json` (as before), `can1` → `motor_limits_can1.json`, any `canN` →
+`motor_limits_canN.json` (`init_motor.limits_file`). Every tool picks the file from `--port`
+(`init_motor.py --port can1 ...` writes `motor_limits_can1.json`); `health.py --port can0 can1`
+checks both buses, each against its own file. The control page, the mapper and the bridge do the same.
+
+Any other CAN adapter gets the next free `canN` (never can0 / can1), also 1 Mbit/s. A swapped-in
+adapter: add its serial (`cat /sys/class/net/canX/device/../serial`) to `MAP` in `can-names.sh`.
+Check without changing anything: `DRYRUN=1 /etc/udev/can-names.sh`; what it did at boot:
+`journalctl -t can-names` (or `logread | grep can-names`).
+
+**Old setup (CANable2 with slcan firmware),** on the target, as root:
 
 ```bash
 pkill slcand; sleep 1                          # stop an old instance (if any)

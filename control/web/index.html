@@ -51,22 +51,23 @@
  </section>
 
  <section>
-  <h2>Health check <span class="sp"></span>
+  <h2>Health check <span class="dim" id="busst" style="text-transform:none;letter-spacing:0"></span><span class="sp"></span>
    <label class="dim">loss check <input type="number" id="hn" value="100" min="0" max="2000"> reads/motor</label>
    <button id="health" class="pri">Run health check</button>
    <button id="lowest" title="health.py --action lowest: all motors to their lower limit, together">All to bottom</button></h2>
-  <div class="dim">Read-only: bus, every motor that answers (model, temperature, voltage, errors), position vs
-   limits, lost CAN replies. Nothing moves.</div>
+  <div class="dim">Read-only, every bus in turn: bus, every motor that answers (model, temperature, voltage,
+   errors), position vs that bus's limits, lost CAN replies. Nothing moves. <i>All to bottom</i> moves the
+   motors of all buses together.</div>
   <div id="hsum" style="margin-top:6px"></div>
  </section>
 
  <section>
   <h2>Init motors (limits) <span class="sp"></span>
-   <button id="scanbtn" title="read-only: every ID 1..30 that answers is added to motor_limits.json">Scan bus</button>
+   <button id="scanbtn" title="read-only, every bus: each ID 1..30 that answers is added to that bus's limits file">Scan buses</button>
    <button id="initbtn" class="pri">Start init</button></h2>
   <div class="row" id="initids"></div>
   <div class="row" style="margin-top:6px">
-   <button id="selall">all</button><button id="selnone">none</button>
+   <span id="selbus"></span><button id="selnone">none</button>
    <label class="dim">speed <input type="number" id="ispeed" value="150"> dps</label>
    <label class="dim">hit at <input type="number" id="icur" value="0.5" step="0.1"> A</label>
    <label class="dim">top margin <input type="number" id="iback" value="20"> °</label>
@@ -82,7 +83,10 @@
   <p class="note">All selected motors are switched off: move them ALL by hand to the bottom, then press <b>Enter</b> below.
    Each is zeroed, then they climb one after the other until they hit the top (current or stall), set the upper limit
    <i>top margin</i> below it and roll back. The lower limit is <i>bottom margin</i> above the bottom: nothing is ever sent below it. If one fails you are asked to go on (<b>Enter</b>) or stop (<b>q</b>).
-   Ids = motor_limits.json (<b>Scan bus</b> adds every motor that answers, ids 1..30; <span style="color:var(--bad)">red</span> = no limits yet); or add one by hand: <input type="number" id="iadd" min="1" max="30" style="width:56px"> <button id="iaddb">+</button></p>
+   Motors = bus/id; each bus has its own limits file (can0: motor_limits.json, can1: motor_limits_can1.json).
+   Init / acceleration: <b>one bus at a time</b>. <b>Scan buses</b> adds every motor that answers (ids 1..30);
+   <span style="color:var(--bad)">red</span> = no limits yet. Add one by hand:
+   <select id="iaddbus"></select> <input type="number" id="iadd" min="1" max="30" style="width:56px"> <button id="iaddb">+</button></p>
  </section>
 
  <section class="wide">
@@ -203,7 +207,7 @@ function renderConsole(){
 }
 function renderJob(j){
   if(j.reset){raw="";}
-  if(j.out){raw+=j.out;renderConsole();}
+  if(j.out){raw=(raw+j.out).replace(/[^\r\n]*\r(?=[^\r\n])/g,"");renderConsole();}   // drop overwritten \r progress
   since=j.len;
   $("jobname").textContent=j.name?`${j.name} — ${j.running?"running":"finished (exit "+j.exit+")"}`:"";
   for(const b of ["jenter","jq","jint"]) $(b).disabled=!j.running;
@@ -219,33 +223,50 @@ $("jclear").onclick=()=>{raw="";renderConsole();};
 $("health").onclick=()=>{raw="";renderConsole();$("hsum").textContent="running…";act("/api/health",{n:+$("hn").value});};
 
 // ---------- init ----------
-let initIds=new Set(), initSel=new Set();
+// motors are "bus/id" keys (each bus has its own limits file; ids repeat from bus to bus)
+let initIds=new Set(), initSel=new Set(), BUSES=[];
+const kBus=k=>k.split("/")[0], kId=k=>+k.split("/")[1];
+const kSort=(a,b)=>kBus(a)<kBus(b)?-1:kBus(a)>kBus(b)?1:kId(a)-kId(b);
 function renderInit(){
-  $("initids").innerHTML=[...initIds].sort((a,b)=>a-b).map(i=>{const m=M.find(x=>x.id===i);
-    const tip=!m?"not in motor_limits.json yet":!m.has_limits?(m.place||"no place")+" · no limits yet: run init":
+  let last=null;
+  $("initids").innerHTML=[...initIds].sort(kSort).map(k=>{const m=M.find(x=>x.key===k);
+    const tip=!m?"not in its bus's limits file yet":!m.has_limits?(m.place||"no place")+" · no limits yet: run init":
       (m.place||"no place")+" · range "+m.range_mm+" mm · init "+(m.written_at||"?");
-    return `<label class="chk" title="${tip}"${m&&m.has_limits?"":' style="color:var(--bad)"'}>`+
-      `<input type="checkbox" data-id="${i}" ${initSel.has(i)?"checked":""}>${i}${m&&m.place?` <span class="dim">${m.place}</span>`:""}</label>`;}).join("")||'<span class="dim">no motors known: Scan bus or add an id</span>';
+    const head=kBus(k)!==last?`<b class="dim" style="margin:0 6px 0 ${last?14:0}px">${kBus(k)}</b>`:"";
+    last=kBus(k);
+    return head+`<label class="chk" title="${k}: ${tip}"${m&&m.has_limits?"":' style="color:var(--bad)"'}>`+
+      `<input type="checkbox" data-key="${k}" ${initSel.has(k)?"checked":""}>${kId(k)}${m&&m.place?` <span class="dim">${m.place}</span>`:""}</label>`;}).join("")||'<span class="dim">no motors known: Scan buses or add one</span>';
+  const bs=BUSES.map(b=>`<button data-selbus="${b}">all ${b}</button>`).join("");
+  if($("selbus").innerHTML!==bs) $("selbus").innerHTML=bs;
+  const opts=BUSES.map(b=>`<option>${b}</option>`).join("");
+  if($("iaddbus").innerHTML!==opts) $("iaddbus").innerHTML=opts;
 }
-$("initids").addEventListener("change",e=>{const i=+e.target.dataset.id;e.target.checked?initSel.add(i):initSel.delete(i);});
-$("selall").onclick=()=>{initSel=new Set(initIds);renderInit();};
+$("initids").addEventListener("change",e=>{const k=e.target.dataset.key;if(k)e.target.checked?initSel.add(k):initSel.delete(k);});
+$("selbus").addEventListener("click",e=>{const b=e.target.dataset.selbus;if(!b)return;
+  initSel=new Set([...initIds].filter(k=>kBus(k)===b));renderInit();});
 $("selnone").onclick=()=>{initSel=new Set();renderInit();};
 $("scanbtn").onclick=()=>{raw="";renderConsole();act("/api/scan",{});};
-$("iaddb").onclick=()=>{const i=+$("iadd").value;if(i>=1&&i<=30){initIds.add(i);initSel.add(i);renderInit();}};
+$("iaddb").onclick=()=>{const i=+$("iadd").value,b=$("iaddbus").value;
+  if(b&&i>=1&&i<=30){initIds.add(b+"/"+i);initSel.add(b+"/"+i);renderInit();}};
+function selected(what){
+  const motors=[...initSel].sort(kSort);
+  if(!motors.length){msg(`select the motors ${what}`,"err");return null;}
+  const buses=[...new Set(motors.map(kBus))];
+  if(buses.length>1){msg(`motors of ${buses.join(" and ")} selected: ${what} runs on one bus at a time`,"err");return null;}
+  return motors;
+}
 $("initbtn").onclick=()=>{
-  const ids=[...initSel].sort((a,b)=>a-b);
-  if(!ids.length){msg("select the motors to init","err");return;}
-  if(!confirm(`Init motors ${ids.join(", ")}?\nThey are switched off (free), you move them all to the bottom, then they climb one by one to their top.`)) return;
+  const motors=selected("to init"); if(!motors) return;
+  if(!confirm(`Init motors ${motors.join(", ")}?\nThey are switched off (free), you move them all to the bottom, then they climb one by one to their top.`)) return;
   raw="";renderConsole();
-  act("/api/init",{ids,speed:$("ispeed").value,max_current:$("icur").value,backoff:$("iback").value,rollback:$("iroll").value,
+  act("/api/init",{motors,speed:$("ispeed").value,max_current:$("icur").value,backoff:$("iback").value,rollback:$("iroll").value,
     bottom_margin:$("imargin").value,set_accel:$("iaccinit").checked,accel:$("iacc").value,decel:$("idec").value});
 };
 function accJob(write){
-  const ids=[...initSel].sort((a,b)=>a-b);
-  if(!ids.length){msg("select the motors","err");return;}
-  if(write&&!confirm(`Write acceleration ${$("iacc").value} / deceleration ${$("idec").value} dps/s to motors ${ids.join(", ")} (flash)?`)) return;
+  const motors=selected("for the acceleration"); if(!motors) return;
+  if(write&&!confirm(`Write acceleration ${$("iacc").value} / deceleration ${$("idec").value} dps/s to motors ${motors.join(", ")} (flash)?`)) return;
   raw="";renderConsole();
-  act("/api/accel",{ids,write,accel:$("iacc").value,decel:$("idec").value});
+  act("/api/accel",{motors,write,accel:$("iacc").value,decel:$("idec").value});
 }
 $("accread").onclick=()=>accJob(false);
 $("accwrite").onclick=()=>accJob(true);
@@ -298,10 +319,11 @@ $("dirhand").onclick=async()=>{await act("/api/direction/from_hand",{target_deg:
 // ---------- polling ----------
 let motorsSig="";
 async function loadMotors(){
-  const r=await api("/api/motors"), sig=JSON.stringify([r.motors,r.layout_ids]);
+  const r=await api("/api/motors"), sig=JSON.stringify([r.motors,r.layout_keys,r.buses]);
   if(sig===motorsSig) return;                       // unchanged: keep sliders / typed values
   motorsSig=sig; M=r.motors;
-  for(const m of M) initIds.add(m.id);
+  BUSES=r.buses||[];
+  for(const m of M) initIds.add(m.key);
   renderInit();
 }
 async function poll(){
@@ -309,6 +331,8 @@ async function poll(){
     S=await api("/api/status?since="+since);
     renderSvc(); renderJob(S.job); renderLed(S.led);
     $("canbusy").textContent=S.can_busy?"CAN busy: "+S.can_busy:"";
+    if(S.buses) $("busst").innerHTML=S.buses.map(b=>S.present.includes(b)?b
+      :`<span style="color:var(--bad)" title="no such interface: adapter unplugged?">${b} missing</span>`).join(" · ");
     const busy=!!S.can_busy;
     for(const id of ["health","scanbtn","initbtn","lowest","accread","accwrite"]) $(id).disabled=busy;
   }catch(e){$("canbusy").textContent="control server not reachable";}

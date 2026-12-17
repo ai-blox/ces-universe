@@ -43,7 +43,7 @@ import math
 import sys
 import time
 
-from init_motor import LIMITS_FILE, get_limits
+from init_motor import get_limits, limits_file
 from rmd import RMDMotor
 
 GUARD_DEG = 2.0           # stop the motor if it ever goes this far past a limit
@@ -85,6 +85,18 @@ class LimitedMotor:
     def inside(self) -> bool:
         return -GUARD_DEG <= self.rel() <= self.range + GUARD_DEG
 
+    def clamp(self, target: float) -> float:
+        """The target clamped to [lower, upper] (refused if anything is not finite). Every
+        command goes through here: go_abs, and the bridge's batched commands (can_batch)."""
+        if not (math.isfinite(target) and math.isfinite(self.lower) and math.isfinite(self.upper)
+                and self.lower <= self.upper):
+            raise ValueError(f"refused: target {target} / limits {self.lower}..{self.upper}")
+        clamped = min(max(target, self.lower), self.upper)
+        if clamped != target:
+            print(f"  clamped to limit: {self.cm(target - self.lower):.3f} -> "
+                  f"{self.cm(clamped - self.lower):.3f} cm")
+        return clamped
+
     def go_abs(self, target: float, speed_dps: int, guard: bool = True, wait: bool = True) -> float:
         """Move to an absolute angle (deg), clamped to [lower, upper].
 
@@ -96,13 +108,7 @@ class LimitedMotor:
         polling). The motor runs the move by itself and a new target replaces the old
         one mid-move. Safety is then only the clamp to [lower, upper]: no guard/runaway
         watch and no timing printout."""
-        if not (math.isfinite(target) and math.isfinite(self.lower) and math.isfinite(self.upper)
-                and self.lower <= self.upper):
-            raise ValueError(f"refused: target {target} / limits {self.lower}..{self.upper}")
-        clamped = min(max(target, self.lower), self.upper)
-        if clamped != target:
-            print(f"  clamped to limit: {self.cm(target - self.lower):.3f} -> "
-                  f"{self.cm(clamped - self.lower):.3f} cm")
+        clamped = self.clamp(target)
         if not wait:
             self.m.move_absolute(clamped, speed_dps)
             return clamped
@@ -172,7 +178,8 @@ def main():
     ap.add_argument("--baud", type=int, default=115200, help="RS485 baud rate")
     ap.add_argument("--id", type=int, default=None,
                     help="motor ID 1..32 (default: the only motor in the limits file)")
-    ap.add_argument("--limits", default=LIMITS_FILE, help="limits JSON written by init_motor.py")
+    ap.add_argument("--limits", default=None,
+                    help="limits JSON written by init_motor.py (default: the one of --port)")
     ap.add_argument("--speed-kp", type=float, default=DEFAULT_SPEED_KP,
                     help="speed-loop KP written to motor RAM for this run "
                          "(default 0 = use the motor's flash value; tune with tune_motor.py)")
@@ -186,6 +193,7 @@ def main():
     ap.add_argument("--accel", type=float, default=None,
                     help="write position acceleration/deceleration in cm/s^2 (flash)")
     a = ap.parse_args()
+    a.limits = a.limits or limits_file(a.port)
 
     try:
         mid, lim = get_limits(a.id, a.limits)
