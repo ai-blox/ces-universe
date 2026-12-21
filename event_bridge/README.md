@@ -205,6 +205,23 @@ a hand up or moving -> **hand play** (`hand_play.py`, made from the recording
   (`pl_period_s` 0.7, `pl_damping` 0.7), so it swings like a wing with a little weight instead of
   jumping with every frame. Sky colours: low wing deep blue, middle white, high wing gold
   (sunlit). `pl_gain` 0.5 = how far the tips go up / down around `pl_mid` 0.5.
+- **the human wave** (from the recording `20261221-152406-humane_wave_l_r`): do the dance wave (arms
+  out, a ripple from one hand through the elbows to the other hand) -> the balls answer with a wave
+  going round the rings, clockwise or counter-clockwise the way your wave moved (same mapping as
+  the hand angles / le manège): a raised spoke (all rings together) starts at the tip of the hand
+  your wave started at (the plane's axis) and turns `hw_turn_deg` 360°, `hw_slow` 5x slower than
+  you (`hw_min_s` 3 .. `hw_max_s` 5 s: with a `hw_width_deg` 50° crest that keeps the inner ring
+  (265 mm travel) near the 400 mm/s limit), sea colours (deep blue trough, foam-white crest), then
+  a smaller echo 0.8 s later. `hw_spiral_deg` > 0 makes the inner rings lag (a spiral).
+  Detection (condition `human_wave`, also turns hand play on; ctx `human_wave` = count, from / to
+  side, duration, turn +1 / -1):
+  peaks of each wrist / elbow height above the shoulder line; a wave = the first wrist peaks
+  (>= `hw_min_h` 0.15) and drops again quickly (>= `hw_sharp_drop` 0.2 in 0.4 s: a plane's wing
+  stays up), the other wrist peaks 0.3 .. 1.2 s later, its elbow peaked in between, and at each
+  wrist peak the other wrist is >= `hw_anti` 0.6 torso lengths lower (see-saw). Found 4 of 4 in
+  the recording, none in the plane / manège / duck hunt recordings, 2 in the random hand
+  movements one (spread-arm flapping, close to a wave). About 0.2 s after the wave reaches the
+  second hand.
 All settings: the rule's `params` (`hand_play.DEFAULTS`). The debug page shows each hand's reach /
 speed, the hand distance and the hand play state.
 

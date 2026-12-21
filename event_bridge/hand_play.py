@@ -30,6 +30,12 @@ result is ctx["hand_play"] for both effects.
                 on the left hand's side), that banks with the arms (ctx
                 wing_bank, up to pl_max_bank deg) through a damped spring, so it moves like a wing
                 with some weight; sky colours: low wing deep blue, middle white, high wing gold
+    human wave  (recording 20261221-152406-humane_wave_l_r; detectors human_wave): after the
+                person's wave the balls answer with a wave going round the rings, clockwise or
+                counter-clockwise the way the person's wave moved: a raised spoke (all rings
+                together) starts at the tip of the hand the wave started at (the plane's axis)
+                and turns hw_turn_deg, hw_slow x slower than the person (hw_min_s .. hw_max_s), sea
+                colours (deep blue trough, foam-white crest), then a smaller echo
 Parameters: the rule's params (config.json), see DEFAULTS.
 """
 import math
@@ -45,7 +51,12 @@ DEFAULTS = {
     # the plane (arms spread like wings, banking left / right)
     "pl_span_from": 1.4, "pl_span_full": 1.9, "pl_mid": 0.5, "pl_gain": 0.5, "pl_max_bank": 50.0,
     "pl_period_s": 0.7, "pl_damping": 0.7, "pl_level_s": 0.3,
+    # the answer to a human wave (detectors human_wave)
+    "hw_slow": 5.0, "hw_min_s": 3.0, "hw_max_s": 5.0, "hw_turn_deg": 360.0, "hw_width_deg": 50.0,
+    "hw_spiral_deg": 0.0, "hw_low": 0.15, "hw_amp": 0.7, "hw_echoes": 1, "hw_echo_gap_s": 0.8,
 }
+
+SEA = [(0, 20, 110), (0, 120, 255), (0, 230, 220), (200, 255, 255)]   # trough -> crest (foam)
 
 SKY = [(0, 10, 120), (0, 90, 255), (150, 210, 255), (255, 255, 230), (255, 170, 20)]   # low wing -> high wing
 
@@ -114,6 +125,10 @@ class HandPlay:
         self.pl_bank, self.pl_vel = 0.0, 0.0  # its bank (deg, spring-damped) and bank rate
         self.pl_axis = None              # installation angle of the left wing tip
         self.pl_on = False
+        w = ctx.get("human_wave") or {}
+        self.hw_seen = w.get("n", 0) - (1 if w.get("recent") else 0)   # a fresh wave started us: answer it
+        self.hw = []                     # answer waves: {t0, from (angle), dur, amp}
+        self.n_waves = 0
         self.log("HAND PLAY start")
 
     # ---- per tick -------------------------------------------------------------------------------
@@ -174,6 +189,7 @@ class HandPlay:
                                             else "stopping"))
 
         self._plane(ctx, hands, dt)
+        self._answer_waves(now, ctx, hands)
 
         t = now - self.t0
         heights, colors = {}, {}
@@ -209,6 +225,11 @@ class HandPlay:
                 ph, pc = self._plane_ball(m)
                 h = h + (ph - h) * self.pl
                 c = _over(c, pc, self.pl)
+            if self.hw:                                                  # answering a human wave
+                kW = [self._wave_ball(m, wv, now) for wv in self.hw]
+                k, W = max(x[0] for x in kW), max(x[1] for x in kW)    # all waves together
+                h = h + (p["hw_low"] + p["hw_amp"] * k - h) * W
+                c = _over(c, _grad(SEA, 0.15 + 0.85 * k), W)
             if mg > 0.0:                                                 # le manege on top
                 mh, mc = self._manege(m, ru, mg)
                 h = h + (mh - h) * mg
@@ -218,8 +239,62 @@ class HandPlay:
         self.state = {"heights": heights, "colors": colors, "sparks": len(self.sparks),
                       "both_up": both_up, "together": tog, "n_sparks": self.n_sparks, "n_bursts": self.n_bursts,
                       "manege": round(self.mg_rate),
-                      "plane": round(self.pl_bank) if self.pl > 0.3 else None}
+                      "plane": round(self.pl_bank) if self.pl > 0.3 else None,
+                      "waves": self.n_waves, "wave_now": bool(self.hw)}
         return self.state
+
+    def _tips(self, hands):
+        """Installation angles of the left / right wing tips: 180 deg apart, centred between where
+        the hands point (as the plane); None without both hands (then the plane's last axis)."""
+        if len(hands) == 2:
+            la = hands["left"].get("aim", hands["left"]["angle"])
+            ra = hands["right"].get("aim", hands["right"]["angle"])
+            mid = (ra + ((la - ra + 180.0) % 360.0 - 180.0) / 2.0) % 360.0
+            a1, a2 = (mid + 90.0) % 360.0, (mid - 90.0) % 360.0
+            left = a1 if _adist(a1, la) <= _adist(a2, la) else a2
+            return left, (left + 180.0) % 360.0
+        if self.pl_axis is not None:
+            return self.pl_axis, (self.pl_axis + 180.0) % 360.0
+        return None
+
+    def _answer_waves(self, now, ctx, hands):
+        """A new human wave (ctx human_wave n went up): the balls answer with a wave going round
+        the rings (all rings together, a raised spoke), starting at the tip of the hand the
+        person's wave started at and turning the way the wave moved (ctx turn: clockwise or
+        counter-clockwise), hw_turn_deg in hw_slow x the person's time (hw_min_s .. hw_max_s: the
+        motors need the time), plus hw_echoes smaller echoes hw_echo_gap_s apart."""
+        p = self.p
+        w = ctx.get("human_wave") or {}
+        if w.get("n", 0) > self.hw_seen:
+            self.hw_seen = w["n"]
+            tips = self._tips(hands)
+            if tips is not None:
+                start = tips[0] if w.get("from") == "left" else tips[1]
+                dur = min(max(w.get("dur", 0.6) * p["hw_slow"], p["hw_min_s"]), p["hw_max_s"])
+                turn = 1 if w.get("turn", 1) >= 0 else -1
+                for i in range(int(p["hw_echoes"]) + 1):
+                    self.hw.append({"t0": now + i * p["hw_echo_gap_s"], "from": start, "dur": dur,
+                                    "amp": 1.0 / (1 + i), "turn": turn})
+                self.n_waves += 1
+                self.log(f"HAND PLAY human wave from the {w.get('from')} hand ({w.get('dur')} s): "
+                         f"answering from {start:.0f} deg, turning {'+' if turn > 0 else '-'}"
+                         f"{p['hw_turn_deg']:.0f} deg in {dur:.1f} s")
+        self.hw = [wv for wv in self.hw if now - wv["t0"] < wv["dur"]]
+
+    def _wave_ball(self, m, wv, now):
+        """One ball of an answer wave: (crest 0..1, weight 0..1). The crest is a spoke at
+        from + turn x hw_turn_deg x progress (hw_spiral_deg: the inner rings lag behind, 0 = all
+        rings together); the weight fades in / out at the ends."""
+        p = self.p
+        age = now - wv["t0"]
+        if age < 0:
+            return 0.0, 0.0
+        u = age / wv["dur"]                                   # 0 .. 1
+        lag = p["hw_spiral_deg"] * (1.0 - self.ring_u[m["id"]])
+        crest = wv["from"] + wv["turn"] * (p["hw_turn_deg"] * u - lag)
+        k = math.exp(-((_adist(m["angle_deg"], crest) / p["hw_width_deg"]) ** 2)) * wv["amp"]
+        W = _clamp(min(u / 0.08, (1.0 - u) / 0.12))
+        return k, W
 
     def _plane(self, ctx, hands, dt):
         """The plane: arms spread (wrists >= pl_span_from .. pl_span_full torso lengths apart) ->

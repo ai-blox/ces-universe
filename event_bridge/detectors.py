@@ -16,6 +16,11 @@ Conditions (True/False, debounced over frames):
                     torso lengths/s; stays on hand_play_off_frames frames (the hand play effect)
     hand_circle     an arm makes circles (le manege, see _circle); stays on circle_off_frames frames
                     (covers the turn-around when the direction changes); also turns hand_play on
+    human_wave      the main person did a human wave (arms out, a ripple from one hand through the
+                    elbows to the other hand, see _human_wave); on at the wave, held hw_hold_frames
+                    frames; also turns hand_play on. ctx["human_wave"] = {"n" (count), "from", "to"
+                    (the person's side it started / ended on), "dur" (s, hand to hand), "t",
+                    "turn" (+1 / -1: the way it moved, in installation angle, like the hand angles)}
     finger_gun      the main person holds a finger gun (index out >= gun_index, middle / ring / pinky
                     curled <= gun_curl) on a hand: seen on >= gun_frames frames within gun_hold_s.
                     Stays on gun_off_frames frames after the last one (between shots the gun points at
@@ -105,6 +110,8 @@ class Detector:
         self._circ_t = {}                                     # side -> last time it was circling (no gun then)
         self.conds["hand_play"] = Debounced(on, c.get("hand_play_off_frames", 25))
         self.conds["hand_circle"] = Debounced(on, c.get("circle_off_frames", 20))
+        self._hw = {"hist": {}, "checked": {}, "peaks": [], "last_t": -1e18, "n": 0, "x": {}}   # human wave
+        self.conds["human_wave"] = Debounced(1, c.get("hw_hold_frames", 60))   # on at a wave, held ~2-3 s
         self.g_state, self.g_low_t, self.g_start = "down", None, None
         self.disabled = set()      # conditions forced off (from the debug UI)
         self.raw = {}              # last raw (not debounced) value of each condition
@@ -114,6 +121,7 @@ class Detector:
                     "smile": 0.0, "hands": {"left": None, "right": None},
                     "gesture": {"state": "down", "duration_s": None, "count": 0},
                     "fingers": {"left": None, "right": None}, "middle_finger_side": None, "hands_apart": None, "wing_bank": None,
+                    "human_wave": {"n": 0},
                     "gun": {s: self._gun_ctx(self.guns[s]) for s in SIDES}}
 
     @staticmethod
@@ -192,6 +200,90 @@ class Detector:
         a0, a1 = c.get("camera_angle_range", [180.0, 0.0])
         dadx = (a1 - a0) * (-1.0 if self.direction["mirror"] else 1.0)
         return round(-rate * (1.0 if dadx >= 0 else -1.0), 1)
+
+    HW_CHAIN = ("right_wrist", "right_elbow", "left_elbow", "left_wrist")
+
+    def _human_wave(self, kp, ts):
+        """The human wave (dance move, recording 20261221-152406-humane_wave_l_r): arms out, a
+        ripple runs from one hand through the elbows to the other hand. Peaks of each wrist /
+        elbow height (above the shoulder line, torso lengths; a peak = the highest within hw_look_s
+        both sides, risen >= hw_prom) are found hw_look_s late. A wave ends at a wrist peak (B) when:
+        the other wrist (A) peaked hw_gap_min_s .. hw_gap_max_s before, both >= hw_min_h; A dropped
+        >= hw_sharp_drop within hw_sharp_s after its peak (a plane's wing holds up instead); B's
+        elbow peaked in between; each wrist at its peak was >= hw_anti above the other (see-saw).
+        Returns {"from": side A, "to": side B, "dur": s} or None."""
+        c, st = self.c, self._hw
+        sh = [_kp(kp, "left_shoulder"), _kp(kp, "right_shoulder")]
+        hp = [_kp(kp, "left_hip"), _kp(kp, "right_hip")]
+        if None in sh or None in hp:
+            return None
+        sy = (sh[0]["y"] + sh[1]["y"]) / 2
+        T = (hp[0]["y"] + hp[1]["y"]) / 2 - sy
+        if T <= 1:
+            return None
+        look, prom = c.get("hw_look_s", 0.2), c.get("hw_prom", 0.12)
+        hist, peaks = st["hist"], st["peaks"]
+        found = None
+        for n in self.HW_CHAIN:
+            q = _kp(kp, n)
+            H = hist.setdefault(n, [])
+            if q is not None:
+                H.append((ts, (sy - q["y"]) / T))
+                if n.endswith("wrist"):                       # last image x of each wrist
+                    st["x"][n.split("_")[0]] = [(ts, q["x"])]
+            while H and ts - H[0][0] > 2.5:
+                H.pop(0)
+            for tc, hc in [x for x in H if ts - x[0] >= look and x[0] > st["checked"].get(n, -1e18)]:
+                st["checked"][n] = tc
+                if any(pk[1] == n and abs(pk[0] - tc) < 0.25 for pk in peaks):
+                    continue
+                win = [x[1] for x in H if abs(x[0] - tc) <= look]
+                before = [x[1] for x in H if tc - 0.8 <= x[0] <= tc]
+                after = [x[1] for x in H if x[0] >= tc]
+                if hc >= max(win) and hc - min(before) >= prom and hc - min(after) >= prom * 0.5:
+                    peaks.append((tc, n, hc))
+                    if n.endswith("wrist"):
+                        found = self._hw_match(peaks, (tc, n, hc), hist) or found
+        st["peaks"] = [pk for pk in peaks if ts - pk[0] <= 3.0]
+        if found and found["t"] - st["last_t"] > 0.8:
+            st["last_t"] = found["t"]
+            return found
+        return None
+
+    def _hw_match(self, peaks, wB, hist):
+        c = self.c
+        tB, nB, hB = wB
+        sB = nB.split("_")[0]
+        sA = "left" if sB == "right" else "right"
+        min_h = c.get("hw_min_h", 0.15)
+        if hB < min_h:
+            return None
+
+        def at(side, t):                                     # a wrist's height near time t
+            hs = [(abs(tt - t), h) for tt, h in hist.get(f"{side}_wrist", []) if abs(tt - t) <= 0.1]
+            return min(hs)[1] if hs else None
+
+        for tA, _, hA in sorted((pk for pk in peaks if pk[1] == f"{sA}_wrist" and pk[2] >= min_h
+                                 and c.get("hw_gap_min_s", 0.3) <= tB - pk[0] <= c.get("hw_gap_max_s", 1.2)),
+                                key=lambda pk: -pk[0]):
+            after = [h for t, h in hist.get(f"{sA}_wrist", []) if tA < t <= tA + c.get("hw_sharp_s", 0.4)]
+            if not after or hA - min(after) < c.get("hw_sharp_drop", 0.2):
+                continue
+            if not any(pk[1] == f"{sB}_elbow" and tA + 0.15 <= pk[0] <= tB + 0.25 for pk in peaks):
+                continue
+            oA, oB = at(sB, tA), at(sA, tB)
+            anti = c.get("hw_anti", 0.6)
+            if oA is None or oB is None or hA - oA < anti or hB - oB < anti:
+                continue
+            # which way round: the wave moved across the image from wrist A to wrist B; image x ->
+            # installation angle like the hand angles (camera_angle_range, mirror; see _circle)
+            xs = {s: st[-1][1] for s, st in self._hw["x"].items() if st}
+            dx = (xs.get(sB, 0.0) - xs.get(sA, 0.0)) if len(xs) == 2 else (1.0 if sA == "right" else -1.0)
+            a0, a1 = c.get("camera_angle_range", [180.0, 0.0])
+            dadx = (a1 - a0) * (-1.0 if self.direction["mirror"] else 1.0)
+            turn = 1 if dx * dadx >= 0 else -1          # +1 = increasing installation angle
+            return {"t": tB, "from": sA, "to": sB, "dur": round(tB - tA, 2), "turn": turn}
+        return None
 
     def _track_hands(self, kp, box, w, ts=None):
         """Update ctx["hands"][side] from the wrists. Returns {side: raw height or None}.
@@ -373,7 +465,13 @@ class Detector:
                 raw[f"{side}_hand_up"] = heights[side] is not None and heights[side] >= up_at
             raw["hand_up"] = raw["left_hand_up"] or raw["right_hand_up"]
             raw["hand_circle"] = any(h is not None and h["circle"] for h in ctx["hands"].values())
-            raw["hand_play"] = raw["hand_up"] or raw["hand_circle"] or any(   # or moving fast above the hip
+            hw = self._human_wave(main.get("keypoints", {}), d.get("ts") or time.time())
+            if hw:
+                self._hw["n"] += 1
+                ctx["human_wave"] = dict(hw, n=self._hw["n"])
+            raw["human_wave"] = hw is not None
+            raw["hand_play"] = raw["hand_up"] or raw["hand_circle"] or raw["human_wave"] \
+                or self.conds["human_wave"].state or any(   # or a hand moving fast above the hip
                 h is not None and h["height"] >= c.get("hand_play_min_height", 0.15)
                 and h["speed"] >= c.get("hand_play_speed", 2.0) for h in ctx["hands"].values())
             raw["both_hands_wave"] = self._gesture(heights, d.get("ts") or time.time())
@@ -390,6 +488,7 @@ class Detector:
                        hands={"left": None, "right": None}, fingers={"left": None, "right": None},
                        middle_finger_side=None, hands_apart=None, wing_bank=None)
             self._wrist_prev, self._circ = {}, {}
+            self._hw.update(hist={}, checked={}, peaks=[], x={})
             for side in SIDES:                     # shot counters keep counting (the game compares)
                 g = self.guns[side]
                 g["gun_t"].clear(); g["hist"].clear()
@@ -408,6 +507,7 @@ class Detector:
             edge = deb.update(raw[n])
             if edge:
                 out.append((n, edge))
+        ctx["human_wave"]["recent"] = self.conds["human_wave"].state   # the last wave is still fresh
         return out
 
 

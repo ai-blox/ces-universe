@@ -52,6 +52,15 @@
     "circle_min_r": 0.4,
     "circle_off_frames": 20,
     "gun_after_circle_s": 2.0,
+    "hw_look_s": 0.2,
+    "hw_prom": 0.12,
+    "hw_min_h": 0.15,
+    "hw_gap_min_s": 0.3,
+    "hw_gap_max_s": 1.2,
+    "hw_sharp_s": 0.4,
+    "hw_sharp_drop": 0.2,
+    "hw_anti": 0.6,
+    "hw_hold_frames": 60,
     "watch_objects": ["cell_phone", "cup", "bottle"]
   },
 
