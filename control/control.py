@@ -41,6 +41,21 @@ The page:
     colour, all on / off. The port is opened on the first command and kept open (reopened after an
     unplug). Animations come later.
 
+Screen (screen.py, unless --no-screen): the Waveshare ESP32-S3-LCD-3.16 on USB (firmware in
+../esp32-s3-lcd) shows the IP and UP/DOWN of --ifaces at all times (default eth0 and the static
+laptop port 10.42.0.100/24, found by its MAC: ../tools/network), plus what runs. Its
+BOOT button answers the questions: short press = yes / go, hold 1.5 s = no / cancel.
+
+Autostart (autostart.py; on by default, --no-autostart turns it off):
+  1. CAN check on every bus (control.py --can-check: no lost replies, no duplicate IDs, every
+     motor of the limits file answers); failed -> press = check again, hold = go on anyway
+  2. "Calibrate all motors?" on the screen (press or no answer in 20 s = yes, hold = no): init_motor.py --auto
+     on every bus in turn (outer ring = can0, two inner rings = can1), the screen says when to
+     move the motors down and press, then shows progress bars (zeroing, then each motor going up)
+  3. starts the bridge (--sink, default motors; the AI is started by systemd, not here); then the screen shows
+     the status, and a press restarts the bridge if it stopped
+        python3 control.py --can-check [--bus can0 can1] [-n 100]     # step 1 alone
+
 CAN is used by one thing at a time: health / init / all-to-bottom (jobs) and the bridge
 exclude each other (the page says why something is refused). The mapper is not checked
 (it only moves on Wiggle): don't Wiggle while something else drives the motors.
@@ -83,9 +98,11 @@ SERVICES = {
 }
 SINKS = ("motors", "both", "simulator")
 SCAN_MAX_ID = 30          # health check and bus scan: IDs 1..SCAN_MAX_ID
+LAN_STATIC_MAC = "00:07:32:cf:5e:b6"   # onboard port with static 10.42.0.100/24 (../tools/network)
 BUSES = ["can0", "can1"]  # default --bus: fixed names from /etc/udev/can-names.sh (motor/can)
 sys.path.insert(0, MOTOR_DIR)
 from init_motor import limits_file   # noqa: E402  (one limits file per bus: can0 -> motor_limits.json)
+from autostart import Autostart      # noqa: E402
 DIRECTION_PATH = os.path.join(BRIDGE_DIR, "direction.json")     # read by event_bridge/detectors.py
 
 
@@ -453,6 +470,71 @@ def scan_bus(bus, max_id=SCAN_MAX_ID, limits_path=None):
     return 1 if dups else 0
 
 
+def can_check_buses(buses, reads=100, max_id=SCAN_MAX_ID):
+    """Autostart CAN check (read-only, nothing moves, nothing written), every bus in turn:
+    interface up, scan IDs 1..max_id, duplicate IDs (health.find_duplicates), `reads` single-try
+    reads per motor without a lost reply and without foreign frames (can_check.measure), and
+    every motor of the bus's limits file answers. Prints a report, then one line
+    'CANCHECK {json}' for autostart.py. Exit code 0 = every bus OK."""
+    import can_check
+    from rmd import RMDMotor
+    from init_motor import load_all_limits
+    from health import find_duplicates
+
+    res = {"ok": True, "buses": {}}
+    for bus in buses:
+        r = {"ok": False, "found": [], "dups": [], "lost": {}, "missing": [], "other": {}, "problems": []}
+        res["buses"][bus] = r
+        print(f"\n== {bus}", flush=True)
+        try:
+            with open(f"/sys/class/net/{bus}/flags") as f:
+                up = int(f.read(), 16) & 0x1
+        except OSError:
+            up = None
+        if not up:
+            r["problems"].append("no interface" if up is None else "interface down")
+            print(f"{bus}: {r['problems'][-1]}")
+            res["ok"] = False
+            continue
+        try:
+            ids = list(range(1, max_id + 1))
+            probe = RMDMotor(bus, ids[0])
+            try:
+                found = probe.scan_ids(ids)
+            finally:
+                probe.close()
+            print(f"answered: {found or 'none'}", flush=True)
+            dups = find_duplicates(bus, found) if found else {}
+            single = [i for i in found if i not in dups]
+            m = can_check.measure(bus, single, reads) if single and reads > 0 else None
+        except OSError as e:
+            r["problems"].append(f"error: {e}")
+            print(f"{bus}: {e}")
+            res["ok"] = False
+            continue
+        r["found"], r["dups"] = single, sorted(dups)
+        if m:
+            can_check.report(m, reads)
+            r["lost"] = {str(i): st["lost"] for i, st in m["stats"].items() if st["lost"]}
+            r["other"] = {f"0x{c:03X}": k for c, k in m["other"].items()}
+        r["missing"] = sorted(set(load_all_limits(limits_file(bus))) - set(found))
+        if not found:
+            r["problems"].append("no motor answers")
+        if r["dups"]:
+            r["problems"].append("duplicate ID " + " ".join(map(str, r["dups"])))
+        if r["lost"]:
+            r["problems"].append("lost " + ", ".join(f"id{i} {k}/{reads}" for i, k in r["lost"].items()))
+        if r["other"]:
+            r["problems"].append("foreign frames " + " ".join(r["other"]))
+        if r["missing"]:
+            r["problems"].append("missing " + " ".join(map(str, r["missing"])))
+        r["ok"] = not r["problems"]
+        res["ok"] = res["ok"] and r["ok"]
+        print(f"{bus}: " + ("OK" if r["ok"] else "; ".join(r["problems"])), flush=True)
+    print("CANCHECK " + json.dumps(res), flush=True)
+    return 0 if res["ok"] else 1
+
+
 # --- LED strip ----------------------------------------------------------------------------
 class Leds:
     """The LED strip (../led_strip/led_strip.py), port kept open between commands."""
@@ -536,10 +618,28 @@ def main():
     ap.add_argument("--scan", action="store_true",
                     help=f"scan IDs 1..{SCAN_MAX_ID} on every --bus, add new motors to that bus's "
                          "limits file, exit")
+    ap.add_argument("--can-check", action="store_true",
+                    help="autostart CAN check on every --bus (losses, duplicate IDs, missing motors), exit")
+    ap.add_argument("-n", "--check-reads", type=int, default=100,
+                    help="CAN check: single-try reads per motor (default 100)")
+    ap.add_argument("--autostart", action="store_true", default=True,
+                    help="(default) at start: CAN check, ask on the screen whether to calibrate all "
+                         "motors, then start the bridge (see autostart.py; the AI is started by systemd)")
+    ap.add_argument("--no-autostart", dest="autostart", action="store_false",
+                    help="no autostart: the screen only shows the status, nothing is started")
+    ap.add_argument("--sink", default="motors", choices=SINKS, help="--autostart: bridge sink (default motors)")
+    ap.add_argument("--ask-timeout", type=float, default=20.0,
+                    help="--autostart: seconds to answer 'calibrate?' before it counts as YES (default 20)")
+    ap.add_argument("--no-screen", action="store_true", help="don't drive the ESP32-S3 screen")
+    ap.add_argument("--ifaces", nargs=2, default=["eth0", "mac:" + LAN_STATIC_MAC], metavar="IF",
+                    help="the two interfaces the screen shows (IP + UP/DOWN): a name or mac:xx:..:xx "
+                         f"(default eth0 and the static laptop port mac:{LAN_STATIC_MAC}, 10.42.0.100)")
     a = ap.parse_args()
     a.bus = list(dict.fromkeys(a.bus))
     if a.scan:
         sys.exit(scan_buses(a.bus))
+    if a.can_check:
+        sys.exit(can_check_buses(a.bus, a.check_reads))
 
     svc = Services()
     job = Job()
@@ -579,12 +679,28 @@ def main():
         job.start(name, [PY, "-u"] + argv, MOTOR_DIR)
         return f"{name} started"
 
+    def start_bridge(sink):
+        if job.running():
+            raise RuntimeError(f"job '{job.name}' is running: wait for it")
+        leds.close()                      # the bridge drives the LED strip: hand the port over
+        return svc.start("bridge", sink)
+
+    screen = None
+    if not a.no_screen:
+        from screen import Screen
+        screen = Screen(a.ifaces)
+        screen.start()
+    auto = Autostart(screen, svc, job, start_job, start_bridge, a.bus, reads=a.check_reads,
+                     ask_timeout=a.ask_timeout, sink=a.sink, auto=a.autostart)
+    if screen or a.autostart:
+        auto.start()
+
     def api_post(path, b):
         if path == "/api/service/start":
+            if b["name"] == "bridge":
+                return start_bridge(b.get("sink"))
             if SERVICES.get(b["name"], {}).get("can") and job.running():
                 raise RuntimeError(f"job '{job.name}' is running: wait for it")
-            if b["name"] == "bridge":
-                leds.close()              # the bridge drives the LED strip: hand the port over
             return svc.start(b["name"], b.get("sink"))
         if path == "/api/service/stop":
             return svc.stop(b["name"])
@@ -672,7 +788,9 @@ def main():
                                         "present": [x for x in a.bus if os.path.isdir(f"/sys/class/net/{x}")],
                                         "meta": {k: {x: v[x] for x in ("title", "port", "help")}
                                                  for k, v in SERVICES.items()}, "sinks": SINKS,
-                                        "bridge_args": svc.args.get("bridge"), "led": leds.status()})
+                                        "bridge_args": svc.args.get("bridge"), "led": leds.status(),
+                                        "autostart": auto.state(),
+                                        "screen": bool(screen and screen.connected)})
             if path == "/api/motors":
                 lay = load_json(os.path.join(BRIDGE_DIR, "layout_target.json"), {"motors": []})
                 keys = sorted({f"{m.get('bus', 'can0')}/{int(m['can_id'])}" for m in lay.get("motors", [])

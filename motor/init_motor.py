@@ -26,9 +26,9 @@ only stopped when it does not answer for --comm-timeout seconds.
   1. motor off (shaft free): move it by hand to the bottom, press Enter
   2. that point is written to ROM as the motor zero (0x64 + reset) = LOWER limit 0 deg
   3. slow speed upward until the torque current exceeds --max-current (or the shaft
-     stalls) = it hit something; stop, back off --backoff deg (20), that is the UPPER limit;
+     stalls) = it hit something; stop, back off --backoff deg (45), that is the UPPER limit;
      then roll back --rollback deg (360) so the motor does not rest at the top
-  The LOWER limit saved in motor_limits.json is zero + --bottom-margin deg (default 20), so no
+  The LOWER limit saved in motor_limits.json is zero + --bottom-margin deg (default 45), so no
   move is ever sent within that distance of the hand-set bottom.
 --auto --id 2 26 3: several motors. All are switched off, you move ALL of them by hand to
   the bottom and press Enter once; each is zeroed, then they climb ONE AFTER THE OTHER (in
@@ -46,7 +46,7 @@ cycle. The limits entry follows the motor to the new ID.
 
 Usage:  python3 init_motor.py [--port /dev/ttyUSB0 | can0] [--id N] [--baud 115200]
         python3 init_motor.py --id 2 --set-id 4
-        python3 init_motor.py --port can0 --id 2 --auto [--max-current 0.5] [--speed 150]
+        python3 init_motor.py --port can0 --id 2 --auto [--max-current 1.2] [--speed 350]
         python3 init_motor.py --id 2 26 3 --auto [--bottom-margin 20] [--accel 20000 --decel 20000]
         python3 init_motor.py --id 2 3 4 --accel 20000 --decel 20000
         python3 init_motor.py --id 2 3 4 --show-accel
@@ -550,19 +550,19 @@ def main():
                     help="limits JSON (default: the one of --port: can0 -> motor_limits.json, "
                          "canN -> motor_limits_canN.json; holds all motors of that bus, keyed by ID)")
     ap.add_argument("--auto", action="store_true", help="automatic zero + find-the-top setup")
-    ap.add_argument("--max-current", type=float, default=0.5,
-                    help="--auto: torque current (A) that means 'hit an object' (default 0.5)")
-    ap.add_argument("--speed", type=float, default=150,
-                    help="--auto: upward speed in dps (default 150)")
+    ap.add_argument("--max-current", type=float, default=1.2,
+                    help="--auto: torque current (A) that means 'hit an object' (default 1.2)")
+    ap.add_argument("--speed", type=float, default=350,
+                    help="--auto: upward speed in dps (default 350)")
     ap.add_argument("--max-travel", type=float, default=5000,
                     help="--auto: stop if nothing is hit within this many deg (default 5000)")
     ap.add_argument("--rollback", type=float, default=360.0,
                     help="--auto: after the setup, move down this many deg from the upper limit "
                          "so the motor does not rest at the top (default 360; 0 = stay at the top)")
-    ap.add_argument("--backoff", type=float, default=20.0,
-                    help="--auto: deg to back off from the hit point = upper limit (default 20)")
-    ap.add_argument("--bottom-margin", type=float, default=20.0,
-                    help="--auto: lower limit = zero + this many deg (default 20)")
+    ap.add_argument("--backoff", type=float, default=45.0,
+                    help="--auto: deg to back off from the hit point = upper limit (default 45)")
+    ap.add_argument("--bottom-margin", type=float, default=45.0,
+                    help="--auto: lower limit = zero + this many deg (default 45)")
     ap.add_argument("--accel", type=float, help="position acceleration to write, dps/s (100..60000)")
     ap.add_argument("--decel", type=float, help="position deceleration to write, dps/s (100..60000)")
     ap.add_argument("--show-accel", action="store_true", help="print acceleration/deceleration of every --id")

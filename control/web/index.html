@@ -39,6 +39,7 @@
  <b>Installation control</b>
  <nav id="links"></nav>
  <span style="flex:1"></span>
+ <span class="dim" id="autost"></span>
  <span class="busy" id="canbusy"></span>
 </header>
 <main>
@@ -68,11 +69,11 @@
   <div class="row" id="initids"></div>
   <div class="row" style="margin-top:6px">
    <span id="selbus"></span><button id="selnone">none</button>
-   <label class="dim">speed <input type="number" id="ispeed" value="150"> dps</label>
-   <label class="dim">hit at <input type="number" id="icur" value="0.5" step="0.1"> A</label>
-   <label class="dim">top margin <input type="number" id="iback" value="20"> °</label>
+   <label class="dim">speed <input type="number" id="ispeed" value="350"> dps</label>
+   <label class="dim">hit at <input type="number" id="icur" value="1.2" step="0.1"> A</label>
+   <label class="dim">top margin <input type="number" id="iback" value="45"> °</label>
    <label class="dim">roll back <input type="number" id="iroll" value="360"> °</label>
-   <label class="dim">bottom margin <input type="number" id="imargin" value="20" min="0"> °</label>
+   <label class="dim">bottom margin <input type="number" id="imargin" value="45" min="0"> °</label>
   </div>
   <div class="row" style="margin-top:6px">
    <label class="dim">acceleration <input type="number" id="iacc" value="20000" min="100" max="60000" step="1000"> dps/s</label>
@@ -331,6 +332,9 @@ async function poll(){
     S=await api("/api/status?since="+since);
     renderSvc(); renderJob(S.job); renderLed(S.led);
     $("canbusy").textContent=S.can_busy?"CAN busy: "+S.can_busy:"";
+    const A=S.autostart||{};
+    $("autost").textContent=(S.screen?"screen ok":"no screen")+(A.enabled?" · autostart: "+A.step:"");
+    $("autost").title=A.detail||"";
     if(S.buses) $("busst").innerHTML=S.buses.map(b=>S.present.includes(b)?b
       :`<span style="color:var(--bad)" title="no such interface: adapter unplugged?">${b} missing</span>`).join(" · ");
     const busy=!!S.can_busy;
