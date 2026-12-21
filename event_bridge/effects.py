@@ -95,6 +95,13 @@ def full_wave_duration(ctx, p):
     return _full_wave_period(ctx, p) * (1.0 + p.get("spread", 0.6)) + 0.2
 
 
-EFFECTS = {f.__name__: f for f in (level, breathe, wave, ripple, follow, follow_hands, hands_level, full_wave, rings)}
+from hunt import Hunt, hunt                      # noqa: E402  (stateful effects: the bridge runs them,
+from hand_play import HandPlay, hand_play        # noqa: E402   see hunt.py / hand_play.py)
+
+EFFECTS = {f.__name__: f for f in (level, breathe, wave, ripple, follow, follow_hands, hands_level, full_wave, rings,
+                                   hunt, hand_play)}
+# stateful effects: the bridge creates one when the rule starts and calls update() every tick,
+# the result is ctx[<effect name>] for the motor effect and the bulb effect of the same name
+GAMES = {"hunt": Hunt, "hand_play": HandPlay}
 # effects that can size a one-shot rule themselves (rule "duration_s": "auto") and fix their period at start
 AUTO = {"full_wave": (full_wave_duration, _full_wave_period)}

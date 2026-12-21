@@ -91,8 +91,8 @@ Deploy from the PC: `tar czf /tmp/eb.tgz --exclude=__pycache__ event_bridge && s
 
 | Option | |
 |---|---|
-| `--record FILE.jsonl` | also save the raw `/meta` frames (to replay a session later) |
-| `--replay FILE.jsonl [--loop]` | use a recording instead of the device |
+| `--record FILE.jsonl` | also save the raw `/meta` frames (to replay a session later; with video: the page's Recording panel) |
+| `--replay FILE.jsonl [--loop]` | use a recording instead of the device (also a recording's `frames.jsonl`) |
 | `--sink print` | dry run: print the positions instead of sending them |
 | `--axelera URL`, `--simulator URL`, `--config FILE`, `--layout motors.json` | overrides |
 | `--ui-port 8090` (0 = off), `--ui-host 0.0.0.0` | debug page (default http://127.0.0.1:8090/) |
@@ -112,11 +112,40 @@ http://127.0.0.1:8090/ while `bridge.py` runs:
 - **Conditions**: raw value of the last frame, debounced state, how long it has been on.
   Untick to force a condition off (its rules stop and it ends like a normal event).
 - **Rules**: PLAYING (the one moving the motors), waiting (active but lower priority), disabled.
-  Untick to disable a scenario; hover a row for its params. "Enable all" restores everything.
+  Untick to disable a scenario; hover a row for its params. "Enable all" switches everything on.
 - **Event log**: events, effect changes and UI toggles.
+- **Recording**: see below.
 
-Toggles only live while the bridge runs. To start with some off, add to config.json:
-`"disabled": {"conditions": ["smile"], "rules": ["phone shown"]}`.
+Toggles only live while the bridge runs. Opt-in rules: config.json
+`"disabled": {"rules": ["someone arrives", "smile", "middle finger", "phone shown"]}` starts them
+switched off; tick one on the page to use it until the bridge restarts ("Enable all" switches them
+on too), or take it out of the list to have it on by default.
+
+## Recording (video + data, to make new animations): `recorder.py`
+
+Recording panel of the debug page: a name (optional), **● Record** / **■ Stop**, then the list of
+recordings with their files (click to download / play) and a delete button. A recording stops by
+itself after `recording.max_s` (1800 s) and does not start with less than `recording.min_free_gb`
+(2 GB) free. Same from a script: `POST /api/record {"action": "start", "name": "..."}` /
+`{"action": "stop"}`, `GET /api/recordings`, `GET /rec/<dir>/<file>`.
+
+One directory per recording in `recording.dir` (`../recordings` = `/home/root/axelera/recordings`),
+named `<YYYYmmdd-HHMMSS>[-name]`:
+
+| File | |
+|---|---|
+| `video.mp4` | the camera, H.264 (Rockchip hardware encoder), made after the stop from `video.mjpg` (the raw JPEGs, kept if the encode fails; a recording left as `.mjpg` by a bridge stop is encoded at the next bridge start) |
+| `frames.jsonl` | one line per video frame, in video order: `{"i", "t", "meta"}`; `meta` = the AI's output for that exact frame (persons + 17 keypoints, hands + 21 points, face / smile, objects, depth) |
+| `motion.jsonl` | one line per bridge tick (`rate_hz`): `t`, `rule` + `effect` playing, `rule_t` (s since it started), `conds` (active conditions), `ctx` (person angle, hands angle / height, fingers, gesture...), `pos` (every motor in mm, in `session.json` `motors` order) |
+| `session.json` | start / stop, frame count + fps, the motor layout (id, layer, angle, radius, min / max mm), the rules + detection settings used, the event log of the recording |
+
+Sync: video frame *i* = line *i* of `frames.jsonl`; `frames.jsonl` and `motion.jsonl` share the `t`
+clock. A new rule / effect can be tried against the same people:
+`python3 bridge.py --replay ../recordings/<dir>/frames.jsonl --sink print` (or `--sink simulator`).
+The video comes from the AI's `/stream/<camera>`, opened only while recording: the size the AI
+streams at (`pose_json_stream.py --video-scale`, default 0.5 = 320x240 for the 640x480 camera; ~0.6 MB/s
+raw). The coordinates in `meta` are always in camera pixels (`meta.size`, 640x480): scale them by
+video width / `meta.size[0]` to draw on the video.
 
 ## How it works
 
@@ -126,7 +155,7 @@ Toggles only live while the bridge runs. To start with some off, add to config.j
 
 1. **Conditions** (`detectors.py`), debounced (`on_frames` / `off_frames`, `person_off_frames`):
    `person`, `left_hand_up`, `right_hand_up`, `hand_up` (either; hand height >= `hand_up_at`),
-   `both_hands_wave` (pulse), `middle_finger`, `smile`, `object:<label>` for each label in `watch_objects`.
+   `both_hands_wave` (pulse), `middle_finger`, `finger_gun`, `smile`, `object:<label>` for each label in `watch_objects`.
    Left / right are the person's own sides (a person facing the camera has the left hand on the image right).
    Each change is logged as `EVENT <condition> start|end`.
 2. **Rules** (`config.json`): `when` a condition is active, play an `effect`.
@@ -134,14 +163,34 @@ Toggles only live while the bridge runs. To start with some off, add to config.j
    The active rule with the highest `priority` wins (ties: the most recent). Nothing active -> `idle`.
 3. **Effects** (`effects.py`) give each motor a height 0..1 of its range:
    `level`, `breathe`, `wave`, `ripple`, `follow` (low bump toward the person),
-   `follow_hands` (one bump per lifted hand), `hands_level` (all up/down with the hand), `full_wave`, `rings` (fixed height per ring).
+   `follow_hands` (one bump per lifted hand), `hands_level` (all up/down with the hand), `full_wave`, `rings` (fixed height per ring),
+   `hunt` (a game, see below: the bridge runs its state, `effects.GAMES`), `hand_play` (same, below).
    Parameters go in the rule's `params`.
 4. Positions are speed-limited (`max_speed_mm_s`), sent at `rate_hz` (only when something moves).
    If the device sends nothing for `stale_s`, it counts as "nobody there".
 
-Default rules: someone arrives -> ripple (4 s); person present -> low bump toward the person
-(`follow`, `amp` 0.3); smile -> everything up; phone shown -> fast wave (5 s);
-a hand up -> **hands up/down** (`hands_level`): ALL spheres go up and down together with the
+Default rules: person present -> low bump toward the person (`follow`, `amp` 0.3); finger guns ->
+the **hunt** game (below);
+opt in (off at start, see Debug page): someone arrives -> ripple (4 s), smile -> everything up,
+phone shown -> fast wave (5 s), middle finger (below), hands up/down (below, replaced by hand play);
+a hand up or moving -> **hand play** (`hand_play.py`, made from the recording
+`20261221-140914-random_hand_movements`; condition `hand_play` = a hand up, or a hand above
+`hand_play_min_height` 0.15 moving faster than `hand_play_speed` 2 torso lengths/s; stays on
+`hand_play_off_frames` 25 frames). Motors + bulbs (bulb rule `hand play`, `"during": "hand play"`):
+- each hand raises a bump of balls where it points (left / right of the body, like the gun aim):
+  higher hand = higher bump, on the ring that matches the height (low -> inner, high -> outer); arm
+  spread out sideways = wider bump. Left hand warm colours (magenta -> orange -> yellow as it rises),
+  right hand cool (blue -> cyan -> green);
+- fast hands throw **sparks**: lit, raised balls that run around the ring in the direction the hand
+  moved and fade out (`spark_speed` 1.8, `spark_life_s` 1.6), colour shifting with the speed;
+- **both hands up** (>= `both_up` 0.5): everything up, rotating rainbow;
+- **hands together** (wrists closer than `together_torso` 0.45 torso lengths, both above
+  `together_min_h`): a ring of a new colour ripples out from the centre;
+- the other bulbs drift slowly through dim blue / purple / teal.
+All settings: the rule's `params` (`hand_play.DEFAULTS`). The debug page shows each hand's reach /
+speed, the hand distance and the hand play state.
+
+The old **hands up/down** (`hands_level`, opt in): ALL spheres go up and down together with the
 highest hand, no direction: hand at `low` (0.35 = `hand_up_at`) -> every motor at its minimum,
 hand at `high` (0.9) -> every motor at its highest point (ring length, capped at its upper limit),
 linear in between. (`follow_hands`, one bump per lifted hand pointing at it, is still available.)
@@ -159,8 +208,8 @@ restarts it. This rule has its own speed limit (`"max_speed_mm_s": 1000`) so fas
 flattened: check that against what the real motors can do before using it on them.
 A rule can override the global `max_speed_mm_s` the same way.
 
-**Middle finger -> inner ring up, the others down** (`middle finger`, priority 60, overrides everything
-while it is shown): a hand of the main person, facing the camera (palm or back), with the middle finger
+**Middle finger -> inner ring up, the others down** (`middle finger`, opt in, priority 60, overrides
+everything while it is shown): a hand of the main person, facing the camera (palm or back), with the middle finger
 extended (>= `middle_finger_ext` 0.7) and index, ring and pinky curled (<= `middle_finger_curl` 0.35);
 thumb ignored. Finger extension comes from the 21 hand landmarks (same bend measure as `../hand_open.py`),
 so it needs the hand model running in pose_json_stream.py. Effect `rings`: a fixed height per ring
@@ -169,6 +218,27 @@ and draws the detected middle finger in red.
 
 The person's direction: `camera_angle_range` maps the left..right of the image to motor angles
 (default left = 180 deg, right = 0 deg); set it to how the camera faces the installation.
+
+## Game: hunt (`hunt.py`, finger guns)
+
+Made from the recording `20261221-134715-duck_hunt_1` (someone "shooting" with finger guns).
+Rule `hunt` (priority 55, plays while `finger_gun` is on) + the bulb rule `hunt` (`"during": "hunt"`):
+
+- **Start**: hold up a finger gun (index out, the other fingers curled, hand above the hips) ->
+  every ball rises (`height` 0.8), every bulb a colour of the rainbow (by angle, slowly turning).
+- **Aim**: the ball each gun points at is lit white: direction = the hand left / right of the body
+  (`gun_aim_gain`), ring = the hand's height (`aim_low` 0.12 -> inner ring, `aim_high` 0.35 -> outer ring).
+- **Shoot**: the recoil flick (the wrist jumps up, `shot_vy` 1.5 torso lengths/s; the hand must come
+  back down before the next shot): every shot brings one ball down (red): the aimed one, or if that
+  one is already down the still-up ball closest to the aim (`ring_cost_deg` 30 per ring away). It comes back up with its
+  colour after `back_s` (8 s); when every ball is down, they all come back.
+- **End**: no finger gun for `gun_off_frames` (60 frames, ~2 s): the game stops (`GAME over: N hits`
+  in the log), the other rules take over.
+
+Detection settings in `"detection"` (`gun_*`, `shot_*`, see detectors.py), game settings in the rule's
+`params` (`hunt.DEFAULTS`: height, aim range, back_s, colours). The debug page shows each hand's gun
+state / shots / aim (dashed arrows in the top view) and how many balls are shot. Try it on the
+recording: `python3 bridge.py --replay ../recordings/20261221-134715-duck_hunt_1/frames.jsonl --sink simulator`.
 
 ## Lights (`lights.py`, config `"lights"`)
 

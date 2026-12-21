@@ -691,7 +691,8 @@ def main():
         screen = Screen(a.ifaces)
         screen.start()
     auto = Autostart(screen, svc, job, start_job, start_bridge, a.bus, reads=a.check_reads,
-                     ask_timeout=a.ask_timeout, sink=a.sink, auto=a.autostart)
+                     ask_timeout=a.ask_timeout, sink=a.sink, auto=a.autostart,
+                     bridge_port=SERVICES["bridge"]["port"])
     if screen or a.autostart:
         auto.start()
 

@@ -12,7 +12,20 @@ Conditions (True/False, debounced over frames):
                     (>= middle_finger_ext) and index, ring, pinky curled (<= middle_finger_curl);
                     per-finger extension from ../hand_open.py (0 = curled, 1 = straight), thumb ignored
     smile           main person's smile >= smile_at
+    hand_play       hand_up, or a hand above hand_play_min_height moving faster than hand_play_speed
+                    torso lengths/s; stays on hand_play_off_frames frames (the hand play effect)
+    finger_gun      the main person holds a finger gun (index out >= gun_index, middle / ring / pinky
+                    curled <= gun_curl) on a hand: seen on >= gun_frames frames within gun_hold_s.
+                    Stays on gun_off_frames frames after the last one (between shots the gun points at
+                    the camera and the fingers are often lost).
     object:<label>  an object of that label (score >= min_object_score), for labels in watch_objects
+
+Finger gun shots (ctx["gun"][side]): a shot is the recoil flick, the wrist jumping UP faster than
+shot_vy torso lengths per second while that hand is armed (gun seen within gun_hold_s); the next shot
+needs the hand to come back down first (>= shot_reset_vy down) or shot_rearm_s. "shots" counts them,
+"aim" = where the hand points now, "shot_aim" = where it pointed shot_aim_lag_s before the flick.
+Aim: direction from the wrist's left/right offset from the body centre (gun_aim_gain image widths per
+torso length, then camera_angle_range / direction.json like the person angle), height as for hands.
 
 Values (ctx, for the effects): n_persons, person_x (0..1 across the image), person_angle (deg, see
 camera_angle_range), person_depth_m, smile (0..1), and per hand
@@ -28,6 +41,7 @@ mirror swaps the image left/right inside camera_angle_range (the arm sweeps the 
 then zero_deg is added to every angle (person and hands). No file = no change.
 """
 
+import collections
 import json
 import os
 import sys
@@ -81,6 +95,10 @@ class Detector:
         self.conds = {n: Debounced(on, off) for n in names}
         self.conds["person"] = Debounced(on, c.get("person_off_frames", 30))   # people blink out briefly
         self.conds["both_hands_wave"] = Debounced(1, 1)                         # pulse: on for one frame
+        self.conds["finger_gun"] = Debounced(on, c.get("gun_off_frames", 45))
+        self.guns = {s: self._new_gun() for s in SIDES}      # per hand: gun frames, wrist history, shots
+        self._wrist_prev = {}                                 # side -> (ts, x, y): hand speed
+        self.conds["hand_play"] = Debounced(on, c.get("hand_play_off_frames", 25))
         self.g_state, self.g_low_t, self.g_start = "down", None, None
         self.disabled = set()      # conditions forced off (from the debug UI)
         self.raw = {}              # last raw (not debounced) value of each condition
@@ -89,7 +107,17 @@ class Detector:
         self.ctx = {"n_persons": 0, "person_x": None, "person_angle": None, "person_depth_m": None,
                     "smile": 0.0, "hands": {"left": None, "right": None},
                     "gesture": {"state": "down", "duration_s": None, "count": 0},
-                    "fingers": {"left": None, "right": None}, "middle_finger_side": None}
+                    "fingers": {"left": None, "right": None}, "middle_finger_side": None, "hands_apart": None,
+                    "gun": {s: self._gun_ctx(self.guns[s]) for s in SIDES}}
+
+    @staticmethod
+    def _new_gun():
+        return {"gun_t": collections.deque(maxlen=30), "hist": collections.deque(maxlen=30),
+                "prev": None, "ready": True, "last_shot": 0.0, "shots": 0, "shot_aim": None, "aim": None}
+
+    @staticmethod
+    def _gun_ctx(g):
+        return {"armed": False, "shots": g["shots"], "aim": g["aim"], "shot_aim": g["shot_aim"]}
 
     @property
     def active(self):
@@ -125,18 +153,27 @@ class Detector:
             return None, None
         return hip_y, hip_y - sh_y
 
-    def _track_hands(self, kp, box, w):
-        """Update ctx["hands"][side] from the wrists. Returns {side: raw height or None}."""
+    def _track_hands(self, kp, box, w, ts=None):
+        """Update ctx["hands"][side] from the wrists. Returns {side: raw height or None}.
+        Per hand: x (0..1 in the image), angle (from x), height (0 hip .. 1 full up), and for the
+        hand play effect: reach (|wrist - shoulder| sideways, torso lengths), speed (torso lengths
+        per second, smoothed), aim (direction from the wrist's offset from the body centre,
+        gun_aim_gain, like the finger gun aim). ctx["hands_apart"]: wrist distance in torso lengths."""
         hip_y, torso = self._body_scale(kp, box)
         k = self.c.get("hand_smooth", 0.5)
         span = 1.0 + self.c.get("hand_full_up_torso", 1.3)        # hip -> shoulder -> full up
-        heights = {}
+        sh = [q for q in (_kp(kp, "left_shoulder"), _kp(kp, "right_shoulder")) if q]
+        body_x = (sum(q["x"] for q in sh) / len(sh)) if sh else ((box["x1"] + box["x2"]) / 2 if box else None)
+        ts = ts or time.time()
+        heights, wrists = {}, {}
         for side in SIDES:
             wr = _kp(kp, f"{side}_wrist")
             if wr is None or torso is None:
                 self.ctx["hands"][side] = None
                 heights[side] = None
+                self._wrist_prev.pop(side, None)
                 continue
+            wrists[side] = wr
             height = min(max((hip_y - wr["y"]) / (span * torso), 0.0), 1.0)
             x = min(max(wr["x"] / w, 0.0), 1.0)
             prev = self.ctx["hands"][side]
@@ -145,9 +182,28 @@ class Detector:
                 height_s = k * prev["height"] + (1 - k) * height
             else:
                 height_s = height
-            self.ctx["hands"][side] = {"x": x, "angle": self._angle(x), "height": height_s}
+            shp = _kp(kp, f"{side}_shoulder")
+            reach = abs(wr["x"] - shp["x"]) / torso if shp else 0.0
+            speed, vx = 0.0, 0.0
+            pw = self._wrist_prev.get(side)
+            if pw and 0.005 < ts - pw[0] < 0.3:
+                dt = ts - pw[0]
+                vx = (wr["x"] - pw[1]) / torso / dt
+                speed = ((wr["x"] - pw[1]) ** 2 + (wr["y"] - pw[2]) ** 2) ** 0.5 / torso / dt
+            self._wrist_prev[side] = (ts, wr["x"], wr["y"])
+            ps = prev.get("speed", 0.0) if prev else 0.0
+            aim_x = (body_x + (wr["x"] - body_x) / torso * self.c.get("gun_aim_gain", 0.8) * w) / w \
+                if body_x is not None else x
+            self.ctx["hands"][side] = {"x": x, "angle": self._angle(x), "height": height_s,
+                                       "reach": round(reach, 3), "speed": round(0.5 * ps + 0.5 * speed, 3),
+                                       "vx": round(vx, 3), "aim": round(self._angle(aim_x), 1)}
             self.debug["wrists"][side] = {"x": wr["x"], "y": wr["y"]}
             heights[side] = height
+        if len(wrists) == 2 and torso:
+            a, b = wrists["left"], wrists["right"]
+            self.ctx["hands_apart"] = round(((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5 / torso, 3)
+        else:
+            self.ctx["hands_apart"] = None
         return heights
 
     def _fingers(self, hands):
@@ -168,6 +224,56 @@ class Detector:
             if per["middle"] >= ext and max(per["index"], per["ring"], per["pinky"]) <= curl:
                 ctx["middle_finger_side"] = side
         return ctx["middle_finger_side"] is not None
+
+    def _guns(self, main, w, ts):
+        """Finger gun pose, aim and recoil shots of the main person's hands. True = a hand is armed."""
+        c = self.c
+        kp, box, hands = main.get("keypoints", {}), main.get("box"), main.get("hands") or {}
+        hip_y, torso = self._body_scale(kp, box)
+        sh = [q for q in (_kp(kp, "left_shoulder"), _kp(kp, "right_shoulder")) if q]
+        body_x = (sum(q["x"] for q in sh) / len(sh)) if sh else ((box["x1"] + box["x2"]) / 2 if box else None)
+        span = 1.0 + c.get("hand_full_up_torso", 1.3)
+        hold, need = c.get("gun_hold_s", 1.0), c.get("gun_frames", 3)
+        armed_any = False
+        for side in SIDES:
+            g = self.guns[side]
+            hand = hands.get(side)
+            wr = _kp(kp, f"{side}_wrist")
+            min_h = c.get("gun_min_height", 0.1)               # a hanging hand is no gun
+            raised = (wr is not None and torso is not None
+                      and (hip_y - wr["y"]) / (span * torso) >= min_h)
+            if raised and hand and hand.get("keypoints") and hand.get("score", 1.0) >= c.get("min_hand_score", 0.5):
+                _, per = openness(hand["keypoints"])
+                if (per["index"] >= c.get("gun_index", 0.55)
+                        and max(per["middle"], per["ring"], per["pinky"]) <= c.get("gun_curl", 0.3)):
+                    g["gun_t"].append(ts)
+            armed = sum(1 for t in g["gun_t"] if ts - t <= hold) >= need
+            if wr is None or torso is None or body_x is None:
+                g["prev"], g["aim"] = None, None
+                self.ctx["gun"][side] = dict(self._gun_ctx(g), armed=armed)
+                armed_any = armed_any or armed
+                continue
+            height = min(max((hip_y - wr["y"]) / (span * torso), 0.0), 1.0)
+            x = (body_x + (wr["x"] - body_x) / torso * c.get("gun_aim_gain", 0.5) * w) / w
+            g["aim"] = {"angle": round(self._angle(x), 1), "height": round(height, 3)}
+            g["hist"].append((ts, g["aim"]))
+            if g["prev"] is not None and 0.005 < ts - g["prev"][0] < 0.25:
+                vy = (wr["y"] - g["prev"][1]) / torso / (ts - g["prev"][0])     # + = down, torso/s
+                if vy >= c.get("shot_reset_vy", 0.5) or ts - g["last_shot"] >= c.get("shot_rearm_s", 0.8):
+                    g["ready"] = True
+                if (armed and g["ready"] and vy <= -c.get("shot_vy", 1.5)
+                        and ts - g["last_shot"] >= c.get("shot_min_gap_s", 0.25)):
+                    lag = ts - c.get("shot_aim_lag_s", 0.15)        # where it pointed before the flick
+                    before = [a for t, a in g["hist"] if t <= lag]
+                    aim = before[-1] if before else g["hist"][0][1]
+                    g["ready"], g["last_shot"] = False, ts
+                    if aim["height"] >= min_h:                      # else: the arm being raised
+                        g["shot_aim"] = dict(aim, t=round(ts, 3))
+                        g["shots"] += 1
+            g["prev"] = (ts, wr["y"])
+            self.ctx["gun"][side] = dict(self._gun_ctx(g), armed=armed)
+            armed_any = armed_any or armed
+        return armed_any
 
     def _gesture(self, heights, ts):
         """Both hands up then down again -> True on the frame it completes (and ctx["gesture"])."""
@@ -210,13 +316,17 @@ class Detector:
                 ctx["person_x"] = min(max((b["x1"] + b["x2"]) / 2 / w, 0.0), 1.0)
                 ctx["person_angle"] = self._angle(ctx["person_x"])
             ctx["person_depth_m"] = main.get("depth_m")
-            heights = self._track_hands(main.get("keypoints", {}), b, w)
+            heights = self._track_hands(main.get("keypoints", {}), b, w, d.get("ts"))
             up_at = c.get("hand_up_at", 0.35)
             for side in SIDES:
                 raw[f"{side}_hand_up"] = heights[side] is not None and heights[side] >= up_at
             raw["hand_up"] = raw["left_hand_up"] or raw["right_hand_up"]
+            raw["hand_play"] = raw["hand_up"] or any(        # a hand up, or moving fast above the hip
+                h is not None and h["height"] >= c.get("hand_play_min_height", 0.15)
+                and h["speed"] >= c.get("hand_play_speed", 2.0) for h in ctx["hands"].values())
             raw["both_hands_wave"] = self._gesture(heights, d.get("ts") or time.time())
             raw["middle_finger"] = self._fingers(main.get("hands"))
+            raw["finger_gun"] = self._guns(main, w, d.get("ts") or time.time())
             face = main.get("face")
             if face:
                 ctx["smile"] = face.get("smile", 0.0)
@@ -226,7 +336,13 @@ class Detector:
             ctx["gesture"]["state"] = "down"
             ctx.update(person_x=None, person_angle=None, person_depth_m=None, smile=0.0,
                        hands={"left": None, "right": None}, fingers={"left": None, "right": None},
-                       middle_finger_side=None)
+                       middle_finger_side=None, hands_apart=None)
+            self._wrist_prev = {}
+            for side in SIDES:                     # shot counters keep counting (the game compares)
+                g = self.guns[side]
+                g["gun_t"].clear(); g["hist"].clear()
+                g["prev"], g["aim"], g["ready"] = None, None, True
+                ctx["gun"][side] = self._gun_ctx(g)
         for o in d.get("objects", []):
             key = f"object:{o['label']}"
             if key in raw and o.get("score", 0) >= c.get("min_object_score", 0.5):

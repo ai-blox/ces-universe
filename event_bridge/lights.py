@@ -115,7 +115,11 @@ def motor_color(places, ctx, active, p):
     return {m["id"]: _gradient(stops, fn(m, p["_t"], ctx, mp)) for m in places}, {}
 
 
-BULB_EFFECTS = {"hand_aim": hand_aim, "motor_color": motor_color}
+from hunt import hunt_bulbs              # noqa: E402  (the game's colours, see hunt.py)
+from hand_play import hand_play_bulbs    # noqa: E402  (see hand_play.py)
+
+BULB_EFFECTS = {"hand_aim": hand_aim, "motor_color": motor_color, "hunt": hunt_bulbs,
+                "hand_play": hand_play_bulbs}
 
 
 # --- DMX map from layout_target.json -------------------------------------------------------------

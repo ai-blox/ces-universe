@@ -38,6 +38,13 @@
  input[type=checkbox]{cursor:pointer}
  .legend{display:flex;gap:12px;flex-wrap:wrap;color:var(--dim);font-size:12px;margin-top:6px}
  .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;vertical-align:middle}
+ #recbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+ #recname{background:#0e1116;color:var(--fg);border:1px solid var(--line);border-radius:5px;padding:3px 7px;font:inherit;width:180px}
+ #recbtn.rec{background:var(--bad);color:#000;border-color:var(--bad);font-weight:600}
+ #recst{color:var(--dim);font-variant-numeric:tabular-nums}
+ #recs td a{color:var(--acc);margin-right:8px;text-decoration:none} #recs td a:hover{text-decoration:underline}
+ .recdot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--bad);animation:blink 1s infinite;vertical-align:middle}
+ @keyframes blink{50%{opacity:.2}}
 </style></head><body>
 <header>
  <b>Event bridge</b>
@@ -45,7 +52,8 @@
  <span class="kv">input <span id="fps">–</span> fps</span>
  <span class="kv">last frame <span id="age">–</span></span>
  <span class="kv">playing <span id="cur">–</span></span>
- <button id="allon">Enable all</button>
+ <span class="kv" id="rechead" style="display:none"><span class="recdot"></span> <span>REC</span></span>
+ <button id="allon" title="also switches on the opt-in rules (someone arrives, smile, middle finger, phone shown)">Enable all</button>
 </header>
 <main>
  <div>
@@ -69,6 +77,14 @@
   </div>
  </div>
  <div>
+  <section><h2>Recording <span class="kv">video + AI data + motors, to make new animations</span></h2>
+   <div id="recbar">
+    <input id="recname" placeholder="name (optional)" maxlength="40">
+    <button id="recbtn">● Record</button>
+    <span id="recst"></span>
+   </div>
+   <table style="margin-top:8px"><thead><tr><th>recording</th><th class="n">length</th><th>files</th><th></th></tr></thead><tbody id="recs"></tbody></table>
+  </section>
   <section><h2>Conditions (events)</h2>
    <table><thead><tr><th>on</th><th>condition</th><th>raw</th><th>state</th><th class="n">since</th></tr></thead><tbody id="conds"></tbody></table>
   </section>
@@ -199,6 +215,8 @@ function drawTop(){
   if(S.ctx.person_angle!=null) arrow(S.ctx.person_angle,rmax*sc*0.55,"#fff","person");
   for(const [side,col] of HANDS){const h=S.ctx.hands&&S.ctx.hands[side];
     if(h&&condOn(side+"_hand_up")) arrow(h.angle,rmax*sc*(0.35+0.6*h.height),col,side);}
+  for(const [side,col] of HANDS){const g=S.ctx.gun&&S.ctx.gun[side];      // finger gun aims
+    if(g&&g.armed&&g.aim){tx.setLineDash([6,4]);arrow(g.aim.angle,rmax*sc*1.05,col,side+" gun");tx.setLineDash([]);}}
   tx.fillStyle="#d8dee9";tx.font="bold 13px sans-serif";tx.fillText(S.current_effect,8,18);
 }
 
@@ -207,12 +225,19 @@ const fmt=v=>v==null?"–":typeof v==="number"?(Math.abs(v)<10?v.toFixed(2):v.to
 function renderVals(){
   const c=S.ctx,rows=[["persons",c.n_persons],["person_x",c.person_x],["person_angle °",c.person_angle],["person_depth m",c.person_depth_m],
     ...HANDS.flatMap(([side])=>{const h=c.hands&&c.hands[side];
-      return [[side+" hand x",h&&h.x],[side+" hand angle °",h&&h.angle],[side+" hand height",h&&h.height]];}),
+      return [[side+" hand x",h&&h.x],[side+" hand angle °",h&&h.angle],[side+" hand height",h&&h.height],
+              [side+" hand reach / speed",h&&h.speed!=null?`${h.reach.toFixed(2)} / ${h.speed.toFixed(1)}`:null]];}),
+    ["hands apart",c.hands_apart],
     ...HANDS.map(([side])=>{const f=c.fingers&&c.fingers[side];
       return [side+" fingers i/m/r/p",f?[f.index,f.middle,f.ring,f.pinky].map(v=>v.toFixed(2)).join(" "):null];}),
     ["middle finger",c.middle_finger_side],
     ["both-hands gesture",c.gesture?c.gesture.state:null],["last gesture s",c.gesture&&c.gesture.duration_s],
-    ["gestures",c.gesture&&c.gesture.count],["smile",c.smile]];
+    ["gestures",c.gesture&&c.gesture.count],["smile",c.smile],
+    ...HANDS.map(([side])=>{const g=c.gun&&c.gun[side];
+      return [side+" finger gun",g?`${g.armed?"ARMED":"–"}  ${g.shots} shots${g.aim?`  aim ${g.aim.angle.toFixed(0)}° h ${g.aim.height.toFixed(2)}`:""}`:null];})];
+  const G=S.game;
+  if(G&&"score" in G) rows.push(["hunt",`${G.score} shot  ${G.down} down now`]);
+  if(G&&"n_sparks" in G) rows.push(["hand play",`${G.sparks} sparks${G.both_up?"  BOTH UP":""}${G.together?"  TOGETHER":""}  (${G.n_sparks} sparks, ${G.n_bursts} bursts)`]);
   const L=S.lights;
   const sp=L&&L.strip_port;
   if(L) rows.push(["light strip",L.strip?`${L.strip} (${L.strip_on} on)`:"off"],
@@ -231,7 +256,44 @@ function renderLog(){
     return `<div class="${cls}">${new Date(t*1000).toLocaleTimeString()} ${m.replace(/&/g,"&amp;").replace(/</g,"&lt;")}</div>`;}).join("");
 }
 
+// ---------- recording ----------
+const esc=s=>String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;");
+const mb=b=>b>=1e6?(b/1e6).toFixed(1)+" MB":(b/1e3).toFixed(0)+" kB";
+const mmss=s=>s==null?"–":`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,"0")}`;
+async function recPost(body){
+  const r=await fetch("/api/record",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const j=await r.json().catch(()=>({ok:false,error:"no answer"}));
+  if(!j.ok) alert(j.error||"failed");
+  loadRecs(); return j;
+}
+$("recbtn").onclick=()=>{ if(!S||!S.recording) return;
+  if(S.recording.active) recPost({action:"stop"});
+  else recPost({action:"start",name:$("recname").value}).then(j=>{if(j.ok)$("recname").value="";}); };
+let recKey=null;
+async function loadRecs(){
+  const list=await (await fetch("/api/recordings")).json().catch(()=>[]);
+  $("recs").innerHTML=list.length?list.map(r=>{
+    const files=Object.entries(r.files).filter(([f])=>!f.endsWith(".tmp"))
+      .map(([f,sz])=>`<a href="/rec/${esc(r.name)}/${esc(f)}" ${f.endsWith(".mp4")?'target="_blank"':`download="${esc(r.name)}-${esc(f)}"`} title="${mb(sz)}">${esc(f)}</a>`).join("");
+    const st=r.recording?'<span class="badge b-dis">recording</span>':r.encoding==="encoding"?'<span class="badge b-wait">encoding mp4…</span>':r.encoding?`<span class="badge b-dis" title="${esc(r.encoding)}">mp4 failed</span>`:"";
+    return `<tr><td>${esc(r.name)} ${st}</td><td class="n">${mmss(r.duration_s)}</td><td>${files}</td>`+
+      `<td>${r.recording?"":`<button data-del="${esc(r.name)}">delete</button>`}</td></tr>`;}).join("")
+    :'<tr><td colspan="4" class="kv">no recording yet</td></tr>';
+  for(const b of $("recs").querySelectorAll("button[data-del]"))
+    b.onclick=()=>{if(confirm(`Delete recording ${b.dataset.del} (video and data)?`)) recPost({action:"delete",name:b.dataset.del});};
+}
+function renderRec(){
+  const R=S.recording; if(!R){$("recbtn").disabled=true;$("recst").textContent="no recorder";return;}
+  $("recbtn").textContent=R.active?"■ Stop":"● Record"; $("recbtn").className=R.active?"rec":"";
+  $("recname").disabled=R.active; $("rechead").style.display=R.active?"":"none";
+  $("recst").textContent=R.active?`${R.name}  ${mmss(R.elapsed_s)} / ${mmss(R.max_s)}  ${R.frames} frames${R.fps?` @ ${R.fps} fps`:""}  ${R.mb} MB`+(R.video_error?`  video: ${R.video_error}`:"")
+    :`saved in ${R.dir}`;
+  const key=JSON.stringify([R.active,R.name,R.encoding]);   // list again when something changed
+  if(key!==recKey){recKey=key;loadRecs();}
+}
+
 function render(){
+  renderRec();
   $("fps").textContent=S.fps.toFixed(1);
   $("age").textContent=S.frame_age_s==null?"never":S.frame_age_s<1?"live":S.frame_age_s.toFixed(1)+" s ago";
   $("cur").textContent=`${S.current} (${S.current_effect})`;

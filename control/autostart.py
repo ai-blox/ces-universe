@@ -15,7 +15,8 @@
      A motor that fails: press = go on with the next one, hold = stop there.
   3. Start the event bridge. The AI is not started here: systemd starts it at boot
      (axelera-autostart.service); the screen only shows its state.
-  4. Then the screen shows what runs; if the bridge stops, BOOT press starts it again.
+  4. Then the screen shows what runs and the animation the bridge plays now ("Playing: <rule>
+     (<effect>)", from its /api/state, every second); if the bridge stops, BOOT press starts it again.
 
 The web page keeps working meanwhile; a job started from it makes the autostart wait.
 """
@@ -24,6 +25,7 @@ import os
 import re
 import threading
 import time
+import urllib.request
 
 ASK_HINT = "press or wait = YES    hold = NO"
 # what the screen calls each bus
@@ -52,12 +54,13 @@ INIT_ARGS = ["--speed", "350", "--max-current", "1.2", "--backoff", "45", "--bot
 
 class Autostart(threading.Thread):
     def __init__(self, screen, svc, job, start_job, start_bridge, buses, reads=100,
-                 ask_timeout=20.0, retry_s=30.0, sink="motors", auto=True):
+                 ask_timeout=20.0, retry_s=30.0, sink="motors", auto=True, bridge_port=8090):
         super().__init__(daemon=True, name="autostart")
         self.screen, self.svc, self.job = screen, svc, job
         self.start_job, self.start_bridge = start_job, start_bridge
         self.buses, self.reads, self.sink = buses, reads, sink
         self.ask_timeout, self.retry_s, self.auto = ask_timeout, retry_s, auto
+        self.bridge_port = bridge_port
         self.step = "idle"
         self.detail = ""
 
@@ -244,18 +247,33 @@ class Autostart(threading.Thread):
                 self.wait_press(self.retry_s)
 
     # --- 4. running ----------------------------------------------------------------------
+    def playing(self):
+        """The animation the bridge plays now: 'rule (effect)', 'idle (effect)', or None if it does
+        not answer (starting up)."""
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.bridge_port}/api/state", timeout=1) as r:
+                s = json.load(r)
+        except (OSError, ValueError):
+            return None
+        rule, effect = s.get("current"), s.get("current_effect") or "?"
+        if not rule:
+            return f"idle ({effect})"
+        return rule if rule.replace(" ", "_") == effect else f"{rule} ({effect})"
+
     def monitor(self):
         while True:
             st = self.svc.status()
             ai, br = st["ai"], st["bridge"]
             lines = [f"AI: {ai['state']}",
                      "Bridge: " + ("running" if br["running"] else "stopped")]
+            if br["running"]:
+                lines.insert(0, f"Playing: {self.playing() or '-'}")
             if self.job.running():
                 lines.append(f"job: {self.job.name}")
             if br["running"] or not self.auto:
                 self.say("running" if br["running"] else "ready",
                          "System running" if br["running"] else "Control ready", "\n".join(lines))
-                time.sleep(2)
+                time.sleep(1)
                 continue
             self.say("stopped", "Bridge stopped", "\n".join(lines), "press = start bridge")
             self.clear_presses()

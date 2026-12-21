@@ -11,10 +11,15 @@ the bulb a raised hand aims at).
 
 Debug page (tracking overlay, conditions, rules, motors, event log; conditions and rules can be
 switched off live): http://127.0.0.1:8090/
+Rules listed in config "disabled" start switched off (opt in on the page): someone arrives, smile,
+middle finger, phone shown.
+Recording (recorder.py, Recording panel of the page): camera video + the AI's per-frame output +
+what every motor did, in <config recording.dir>/<date-time>[-name]/, to build new animations from.
 
     python3 bridge.py                                   # config.json: device -> simulator
     python3 bridge.py --record /tmp/session.jsonl       # also save the raw /meta frames
     python3 bridge.py --replay /tmp/session.jsonl       # replay a recording instead of the device
+    python3 bridge.py --replay ../recordings/<rec>/frames.jsonl --sink print   # a page recording
     python3 bridge.py --sink print                      # dry run on the console
     python3 bridge.py --sink motors                     # real motors over CAN (on the target, config "motors")
     python3 bridge.py --sink both                       # simulator + real motors (they follow their spheres)
@@ -35,24 +40,32 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from hand_open import events as device_frames  # noqa: E402
 from detectors import Detector                 # noqa: E402
-from effects import AUTO, EFFECTS              # noqa: E402
+from effects import AUTO, EFFECTS, GAMES       # noqa: E402
 from lights import Lights                      # noqa: E402
 from sinks import apply_layer_lengths, load_layout, make_sink       # noqa: E402
 
 LOG = collections.deque(maxlen=200)            # (unix time, text) for the debug page
+RECORDER = None                                # recorder.Recorder: gets every log line too
 
 
 def log(msg):
-    LOG.append((time.time(), msg))
+    now = time.time()
+    LOG.append((now, msg))
+    if RECORDER:
+        RECORDER.note(now, msg)
     print(time.strftime("%H:%M:%S ") + msg, flush=True)
 
 
 def replay_frames(path, loop):
+    """Frames of a --record file (one /meta frame per line) or of a recording's frames.jsonl
+    ({"i", "t", "meta"} per line, recorder.py)."""
     while True:
         prev = None
         with open(path) as f:
             for line in f:
                 d = json.loads(line)
+                if "meta" in d and "stream_id" not in d:
+                    d = d["meta"]
                 if prev is not None and "ts" in d:
                     time.sleep(min(max(d["ts"] - prev, 0.0), 1.0))
                 prev = d.get("ts")
@@ -81,6 +94,8 @@ class Bridge:
         self.frame = None          # last /meta frame of the tracked camera
         self.n_frames, self.fps, self._fps_t = 0, 0.0, time.time()
         self.done = False
+        self.recorder = None       # recorder.Recorder (debug page: Recording panel)
+        self.game, self.game_key = None, None   # the game a rule with a GAMES effect is playing
         names = [r.get("name") for r in cfg["rules"]]
         if None in names or len(set(names)) != len(names):
             raise SystemExit("every rule needs a unique 'name'")
@@ -183,6 +198,16 @@ class Bridge:
                 log(f"EFFECT {rule['effect']} ({name}) restarted")
             self.current = (name, start)
         t = now - self.current[1]
+        if rule["effect"] in GAMES:      # a game: one per play of the rule, its state goes in ctx
+            if self.game_key != self.current:
+                self.game = GAMES[rule["effect"]](self.motors, rule.get("params", {}), log)
+                self.game.start(now, ctx)
+                self.game_key = self.current
+            ctx[rule["effect"]] = self.game.update(now, ctx)
+        elif self.game is not None:
+            log(f"GAME over ({self.game_key[0]})" + (f": {self.game.state['score']} hits"
+                                                    if "score" in self.game.state else ""))
+            self.game, self.game_key = None, None
         if self.lights:                  # bulb rules with "during" follow this motor rule, same t
             self.lights.tick(ctx, ctx["active"], now, rule, t)
         fn, params = EFFECTS[rule["effect"]], rule.get("params", {})
@@ -197,6 +222,8 @@ class Bridge:
                 changed = True
             self.pos[m["id"]] = new
             out[m["id"]] = round(new, 1)
+        if self.recorder:
+            self.recorder.tick(now, rule, t, ctx, out)
         return out, changed
 
     def run(self, rate):
@@ -251,6 +278,9 @@ class Bridge:
                 "direction": det.direction,
                 "camera_angle_range": self.cfg["detection"].get("camera_angle_range", [180.0, 0.0]),
                 "lights": self.lights.snapshot() if self.lights else None,
+                "recording": self.recorder.status() if self.recorder else None,
+                "game": ({k: v for k, v in self.game.state.items() if k not in ("heights", "colors")}
+                         if self.game else None),
             }
 
 
@@ -295,6 +325,9 @@ def main():
         lights = Lights(cfg, motors, cfg["sink"]["type"],
                         lay if os.path.isabs(lay) else os.path.join(HERE, lay), log)
     bridge = Bridge(cfg, motors, sink, lights)
+    global RECORDER
+    from recorder import Recorder
+    RECORDER = bridge.recorder = Recorder(cfg, motors, log, HERE)
 
     def on_term(*_):
         raise KeyboardInterrupt          # kill / systemctl stop: same clean exit (motors stopped)
@@ -313,6 +346,8 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        if RECORDER.cur:
+            RECORDER.stop("stopped (bridge exit)")     # files closed; the mp4 encode may not finish
         if lights:
             lights.close()               # strip + bulbs black
         if hasattr(sink, "close"):
