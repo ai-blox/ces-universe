@@ -14,6 +14,8 @@ Conditions (True/False, debounced over frames):
     smile           main person's smile >= smile_at
     hand_play       hand_up, or a hand above hand_play_min_height moving faster than hand_play_speed
                     torso lengths/s; stays on hand_play_off_frames frames (the hand play effect)
+    hand_circle     an arm makes circles (le manege, see _circle); stays on circle_off_frames frames
+                    (covers the turn-around when the direction changes); also turns hand_play on
     finger_gun      the main person holds a finger gun (index out >= gun_index, middle / ring / pinky
                     curled <= gun_curl) on a hand: seen on >= gun_frames frames within gun_hold_s.
                     Stays on gun_off_frames frames after the last one (between shots the gun points at
@@ -43,6 +45,7 @@ then zero_deg is added to every angle (person and hands). No file = no change.
 
 import collections
 import json
+import math
 import os
 import sys
 import time
@@ -98,7 +101,10 @@ class Detector:
         self.conds["finger_gun"] = Debounced(on, c.get("gun_off_frames", 45))
         self.guns = {s: self._new_gun() for s in SIDES}      # per hand: gun frames, wrist history, shots
         self._wrist_prev = {}                                 # side -> (ts, x, y): hand speed
+        self._circ = {}                                       # side -> [(ts, unwrapped angle, r)]: arm circles
+        self._circ_t = {}                                     # side -> last time it was circling (no gun then)
         self.conds["hand_play"] = Debounced(on, c.get("hand_play_off_frames", 25))
+        self.conds["hand_circle"] = Debounced(on, c.get("circle_off_frames", 20))
         self.g_state, self.g_low_t, self.g_start = "down", None, None
         self.disabled = set()      # conditions forced off (from the debug UI)
         self.raw = {}              # last raw (not debounced) value of each condition
@@ -107,7 +113,7 @@ class Detector:
         self.ctx = {"n_persons": 0, "person_x": None, "person_angle": None, "person_depth_m": None,
                     "smile": 0.0, "hands": {"left": None, "right": None},
                     "gesture": {"state": "down", "duration_s": None, "count": 0},
-                    "fingers": {"left": None, "right": None}, "middle_finger_side": None, "hands_apart": None,
+                    "fingers": {"left": None, "right": None}, "middle_finger_side": None, "hands_apart": None, "wing_bank": None,
                     "gun": {s: self._gun_ctx(self.guns[s]) for s in SIDES}}
 
     @staticmethod
@@ -153,6 +159,40 @@ class Detector:
             return None, None
         return hip_y, hip_y - sh_y
 
+    def _circle(self, side, wr, shp, torso, ts):
+        """Arm circles (le manege): the wrist's angle around its shoulder, unwrapped. Circling =
+        it swept >= circle_min_deg within circle_window_s with the arm out (median wrist-shoulder
+        distance >= circle_min_r torso lengths). Returns the turn rate in deg/s, signed in the
+        installation's direction (+ = the way the hand moves over the top of the circle, mapped
+        like the hand angles: mirror / camera_angle_range), 0 when not circling."""
+        c = self.c
+        hist = self._circ.setdefault(side, [])
+        if shp is None:
+            hist.clear()
+            return 0.0
+        dx, dy = (wr["x"] - shp["x"]) / torso, (shp["y"] - wr["y"]) / torso
+        a = math.degrees(math.atan2(dy, dx))
+        if hist and ts - hist[-1][0] < 0.4:
+            a = hist[-1][1] + (a - hist[-1][1] + 180.0) % 360.0 - 180.0
+        else:
+            hist.clear()
+        hist.append((ts, a, math.hypot(dx, dy)))
+        win = c.get("circle_window_s", 1.5)
+        while hist and ts - hist[0][0] > win:
+            hist.pop(0)
+        if len(hist) < 5:
+            return 0.0
+        sweep = hist[-1][1] - hist[0][1]
+        r = sorted(h[2] for h in hist)[len(hist) // 2]
+        if abs(sweep) < c.get("circle_min_deg", 300.0) or r < c.get("circle_min_r", 0.4):
+            return 0.0
+        rate = sweep / max(hist[-1][0] - hist[0][0], 1e-3)      # image deg/s, + = counter-clockwise
+        # counter-clockwise in the image (y up) = the hand goes right -> left over the top;
+        # image x -> installation angle: d angle / dx = (a1 - a0), flipped by mirror (see _angle)
+        a0, a1 = c.get("camera_angle_range", [180.0, 0.0])
+        dadx = (a1 - a0) * (-1.0 if self.direction["mirror"] else 1.0)
+        return round(-rate * (1.0 if dadx >= 0 else -1.0), 1)
+
     def _track_hands(self, kp, box, w, ts=None):
         """Update ctx["hands"][side] from the wrists. Returns {side: raw height or None}.
         Per hand: x (0..1 in the image), angle (from x), height (0 hip .. 1 full up), and for the
@@ -172,6 +212,7 @@ class Detector:
                 self.ctx["hands"][side] = None
                 heights[side] = None
                 self._wrist_prev.pop(side, None)
+                self._circ.pop(side, None)
                 continue
             wrists[side] = wr
             height = min(max((hip_y - wr["y"]) / (span * torso), 0.0), 1.0)
@@ -194,16 +235,21 @@ class Detector:
             ps = prev.get("speed", 0.0) if prev else 0.0
             aim_x = (body_x + (wr["x"] - body_x) / torso * self.c.get("gun_aim_gain", 0.8) * w) / w \
                 if body_x is not None else x
+            circle = self._circle(side, wr, shp, torso, ts)
             self.ctx["hands"][side] = {"x": x, "angle": self._angle(x), "height": height_s,
                                        "reach": round(reach, 3), "speed": round(0.5 * ps + 0.5 * speed, 3),
-                                       "vx": round(vx, 3), "aim": round(self._angle(aim_x), 1)}
+                                       "vx": round(vx, 3), "aim": round(self._angle(aim_x), 1),
+                                       "circle": circle}
             self.debug["wrists"][side] = {"x": wr["x"], "y": wr["y"]}
             heights[side] = height
         if len(wrists) == 2 and torso:
             a, b = wrists["left"], wrists["right"]
             self.ctx["hands_apart"] = round(((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2) ** 0.5 / torso, 3)
+            # "the plane": the wrist-to-wrist line's tilt, deg, + = the person's left hand higher
+            self.ctx["wing_bank"] = round(math.degrees(math.atan2(b["y"] - a["y"], abs(a["x"] - b["x"]) + 1e-6)), 1)
         else:
             self.ctx["hands_apart"] = None
+            self.ctx["wing_bank"] = None
         return heights
 
     def _fingers(self, hands):
@@ -242,6 +288,11 @@ class Detector:
             min_h = c.get("gun_min_height", 0.1)               # a hanging hand is no gun
             raised = (wr is not None and torso is not None
                       and (hip_y - wr["y"]) / (span * torso) >= min_h)
+            th = self.ctx["hands"].get(side)
+            if th and th.get("circle"):                          # an arm circling (le manege) is no gun
+                self._circ_t[side] = ts
+            if ts - self._circ_t.get(side, -1e9) < c.get("gun_after_circle_s", 2.0):
+                raised = False
             if raised and hand and hand.get("keypoints") and hand.get("score", 1.0) >= c.get("min_hand_score", 0.5):
                 _, per = openness(hand["keypoints"])
                 if (per["index"] >= c.get("gun_index", 0.55)
@@ -321,7 +372,8 @@ class Detector:
             for side in SIDES:
                 raw[f"{side}_hand_up"] = heights[side] is not None and heights[side] >= up_at
             raw["hand_up"] = raw["left_hand_up"] or raw["right_hand_up"]
-            raw["hand_play"] = raw["hand_up"] or any(        # a hand up, or moving fast above the hip
+            raw["hand_circle"] = any(h is not None and h["circle"] for h in ctx["hands"].values())
+            raw["hand_play"] = raw["hand_up"] or raw["hand_circle"] or any(   # or moving fast above the hip
                 h is not None and h["height"] >= c.get("hand_play_min_height", 0.15)
                 and h["speed"] >= c.get("hand_play_speed", 2.0) for h in ctx["hands"].values())
             raw["both_hands_wave"] = self._gesture(heights, d.get("ts") or time.time())
@@ -336,8 +388,8 @@ class Detector:
             ctx["gesture"]["state"] = "down"
             ctx.update(person_x=None, person_angle=None, person_depth_m=None, smile=0.0,
                        hands={"left": None, "right": None}, fingers={"left": None, "right": None},
-                       middle_finger_side=None, hands_apart=None)
-            self._wrist_prev = {}
+                       middle_finger_side=None, hands_apart=None, wing_bank=None)
+            self._wrist_prev, self._circ = {}, {}
             for side in SIDES:                     # shot counters keep counting (the game compares)
                 g = self.guns[side]
                 g["gun_t"].clear(); g["hist"].clear()

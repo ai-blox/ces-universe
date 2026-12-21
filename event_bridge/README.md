@@ -186,7 +186,25 @@ a hand up or moving -> **hand play** (`hand_play.py`, made from the recording
 - **both hands up** (>= `both_up` 0.5): everything up, rotating rainbow;
 - **hands together** (wrists closer than `together_torso` 0.45 torso lengths, both above
   `together_min_h`): a ring of a new colour ripples out from the centre;
-- the other bulbs drift slowly through dim blue / purple / teal.
+- the other bulbs drift slowly through dim blue / purple / teal;
+- **le manège** (from the recording `20261221-145410-le_manege`): make big circles with an arm
+  (windmill, either arm, either way) -> a merry-go-round takes over: 3 "horses" per ring bob up and
+  down while the whole thing turns the way your hand goes over the top of the circle, faster when
+  you circle faster; fairground lights (gold / red / cream / white) chase round, each horse's crest
+  in its own colour. Circle the other way: it turns back; stop: it coasts to a stop (~2.5 s).
+  Detection (condition `hand_circle`, also turns hand play on): the wrist's angle around its
+  shoulder sweeps >= `circle_min_deg` 300° within `circle_window_s` 1.5 s, arm out
+  (>= `circle_min_r` 0.4 torso lengths); about 0.8 s after the circles start. A circling arm is
+  not a finger gun for `gun_after_circle_s` (2 s). Settings: `mg_*` in the rule's params
+  (`mg_motor_gear` 0.15: the horses turn at 0.15 x the arm's rate; `mg_light_gear` 0.5 for the lights).
+- **the plane** (from the recording `20261221-150424-leaning_left_right`): spread both arms like
+  wings (wrists >= `pl_span_full` 1.9 torso lengths apart, fading in from `pl_span_from` 1.4) and
+  lean left / right -> the disc becomes one tilted wing: the two hands' tips 180° apart (centred
+  between where the hands point, the left tip on the left hand's side), the wing banks with the
+  wrist-to-wrist line (ctx `wing_bank`, up to `pl_max_bank` 50°) through a damped spring
+  (`pl_period_s` 0.7, `pl_damping` 0.7), so it swings like a wing with a little weight instead of
+  jumping with every frame. Sky colours: low wing deep blue, middle white, high wing gold
+  (sunlit). `pl_gain` 0.5 = how far the tips go up / down around `pl_mid` 0.5.
 All settings: the rule's `params` (`hand_play.DEFAULTS`). The debug page shows each hand's reach /
 speed, the hand distance and the hand play state.
 

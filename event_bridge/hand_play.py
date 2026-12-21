@@ -17,6 +17,19 @@ result is ctx["hand_play"] for both effects.
     together    hands brought together (wrists closer than together_torso torso lengths, both at
                 least together_min_h high, so not hands resting at the hip): a burst of a new colour ripples out from the centre
     background  the other bulbs drift slowly through dim blue / purple / teal
+    le manege   arm circles (recording 20261221-145410-le_manege; detectors hand_circle, ctx
+                hands[side]["circle"] = turn rate): a merry-go-round takes over (fades in with the
+                rate, full at mg_full_rate deg/s): mg_horses "horses" per ring bob up and down and the
+                whole thing turns the way the arm turns (over the top of the circle), at
+                mg_motor_gear x the arm's rate; fairground lights (gold / red / cream / white) chase
+                round faster, each horse's crest in its own colour. Circle the other way: it slows
+                down and turns back; stop: it coasts to a stop in about mg_coast_s
+    the plane   arms spread like wings (recording 20261221-150424-leaning_left_right; wrists
+                pl_span_from .. pl_span_full torso lengths apart): the disc becomes one wing, the
+                two hands' tips 180 deg apart (centred between where the hands point, the left tip
+                on the left hand's side), that banks with the arms (ctx
+                wing_bank, up to pl_max_bank deg) through a damped spring, so it moves like a wing
+                with some weight; sky colours: low wing deep blue, middle white, high wing gold
 Parameters: the rule's params (config.json), see DEFAULTS.
 """
 import math
@@ -26,7 +39,21 @@ DEFAULTS = {
     "base": 0.1, "low": 0.1, "high": 0.75, "min_amp": 0.25, "width_deg": 25.0, "spread_deg": 60.0,
     "spark_speed": 1.8, "spark_life_s": 1.6, "spark_deg_s": 160.0, "max_sparks": 24,
     "both_up": 0.5, "together_torso": 0.45, "together_min_h": 0.15, "burst_s": 1.6, "bg_period_s": 30.0, "bg_level": 0.22,
+    # le manege (arm circles, detectors hand_circle)
+    "mg_full_rate": 300.0, "mg_spin_up_s": 0.4, "mg_coast_s": 2.5, "mg_motor_gear": 0.15, "mg_light_gear": 0.5,
+    "mg_horses": 3, "mg_mid": 0.45, "mg_amp": 0.25,
+    # the plane (arms spread like wings, banking left / right)
+    "pl_span_from": 1.4, "pl_span_full": 1.9, "pl_mid": 0.5, "pl_gain": 0.5, "pl_max_bank": 50.0,
+    "pl_period_s": 0.7, "pl_damping": 0.7, "pl_level_s": 0.3,
 }
+
+SKY = [(0, 10, 120), (0, 90, 255), (150, 210, 255), (255, 255, 230), (255, 170, 20)]   # low wing -> high wing
+
+# le manege: fairground lights per ring (inner -> outer), horse colours on the crests
+MG_RINGS = [[(255, 255, 255), (255, 180, 60)],                       # inner: white / warm white
+            [(255, 150, 0), (255, 0, 40), (255, 150, 0), (255, 255, 160)],  # middle: gold red gold cream
+            [(255, 190, 0), (255, 0, 0)]]                             # outer: gold / red chase
+MG_HORSES = [(255, 0, 120), (0, 120, 255), (0, 230, 80), (180, 0, 255), (255, 90, 0), (0, 220, 220)]
 
 WARM = [(255, 0, 140), (255, 90, 0), (255, 220, 0)]       # left hand, low -> high
 COOL = [(40, 0, 255), (0, 200, 255), (0, 255, 90)]        # right hand, low -> high
@@ -69,6 +96,7 @@ class HandPlay:
         radii = sorted({m["radius_mm"] for m in places})
         self.ring_u = {m["id"]: radii.index(m["radius_mm"]) / max(len(radii) - 1, 1) for m in places}
         self.r_norm = {m["id"]: m["radius_mm"] / max(radii) for m in places}
+        self.ring_n = {m["id"]: sum(1 for q in places if q["radius_mm"] == m["radius_mm"]) for m in places}
         self.rng = random.Random(seed)
         self.state = {"heights": {}, "colors": {}}
 
@@ -79,6 +107,13 @@ class HandPlay:
         self.together = False
         self.spark_t = {}                # side -> last spark time
         self.n_sparks = self.n_bursts = 0
+        self.mg_rate = 0.0               # le manege: smoothed arm turn rate (deg/s, signed)
+        self.mg_motor = self.mg_light = 0.0   # its rotation (deg) for the horses / the lights
+        self.mg_on = False
+        self.pl = 0.0                    # the plane: how much it is on (0..1)
+        self.pl_bank, self.pl_vel = 0.0, 0.0  # its bank (deg, spring-damped) and bank rate
+        self.pl_axis = None              # installation angle of the left wing tip
+        self.pl_on = False
         self.log("HAND PLAY start")
 
     # ---- per tick -------------------------------------------------------------------------------
@@ -96,7 +131,8 @@ class HandPlay:
             col = _grad(WARM if side == "left" else COOL, u)
             bumps.append((h.get("aim", h["angle"]), u, amp, width, col))
             # sparks from fast hands
-            if h.get("speed", 0.0) >= p["spark_speed"] and now - self.spark_t.get(side, 0.0) >= 0.08:
+            if (h.get("speed", 0.0) >= p["spark_speed"] and now - self.spark_t.get(side, 0.0) >= 0.08
+                    and self.pl < 0.5):                      # banking wings throw no sparks
                 self.spark_t[side] = now
                 k = _clamp((h["speed"] - p["spark_speed"]) / 4.0, 0.3, 1.0)
                 hue_shift = 0.15 * k + self.rng.uniform(-0.05, 0.05)
@@ -111,6 +147,7 @@ class HandPlay:
         # hands together -> burst (edge)
         apart = ctx.get("hands_apart")
         tog = (apart is not None and apart <= p["together_torso"] and len(hands) == 2
+               and not self.mg_on and not any(h.get("circle") for h in hands.values())
                and min(h["height"] for h in hands.values()) >= p["together_min_h"])
         if tog and not self.together:
             self.bursts.append((now, _hue(self.rng.random())))
@@ -118,6 +155,25 @@ class HandPlay:
             self.log("HAND PLAY hands together: burst")
         self.together = tog
         self.bursts = [b for b in self.bursts if now - b[0] < p["burst_s"]]
+
+        # le manege: arm circles spin a merry-go-round, it coasts to a stop when they end
+        dt = min(max(now - self.last, 0.0), 0.2)
+        self.last = now
+        rates = [h.get("circle", 0.0) for h in hands.values() if h.get("circle")]
+        if rates:
+            target, tau = max(rates, key=abs), p["mg_spin_up_s"]
+        else:
+            target, tau = 0.0, p["mg_coast_s"]
+        self.mg_rate += (target - self.mg_rate) * (1.0 - math.exp(-dt / tau))
+        self.mg_motor += self.mg_rate * p["mg_motor_gear"] * dt
+        self.mg_light += self.mg_rate * p["mg_light_gear"] * dt
+        mg = _clamp(abs(self.mg_rate) / p["mg_full_rate"])
+        if (mg > 0.3) != self.mg_on:
+            self.mg_on = mg > 0.3
+            self.log("HAND PLAY manege " + (f"turning {'+' if self.mg_rate > 0 else '-'}" if self.mg_on
+                                            else "stopping"))
+
+        self._plane(ctx, hands, dt)
 
         t = now - self.t0
         heights, colors = {}, {}
@@ -149,11 +205,90 @@ class HandPlay:
                 k = math.exp(-((self.r_norm[pl] - front) ** 2) / 0.03)
                 h = max(h, p["base"] + 0.7 * k)
                 c = _over(c, bcol, 1.5 * k)
+            if self.pl > 0.0:                                            # the plane: one tilted wing
+                ph, pc = self._plane_ball(m)
+                h = h + (ph - h) * self.pl
+                c = _over(c, pc, self.pl)
+            if mg > 0.0:                                                 # le manege on top
+                mh, mc = self._manege(m, ru, mg)
+                h = h + (mh - h) * mg
+                c = _over(c, mc, mg)
             heights[pl] = _clamp(h)
             colors[pl] = tuple(int(round(_clamp(v, 0, 255))) for v in c)
         self.state = {"heights": heights, "colors": colors, "sparks": len(self.sparks),
-                      "both_up": both_up, "together": tog, "n_sparks": self.n_sparks, "n_bursts": self.n_bursts}
+                      "both_up": both_up, "together": tog, "n_sparks": self.n_sparks, "n_bursts": self.n_bursts,
+                      "manege": round(self.mg_rate),
+                      "plane": round(self.pl_bank) if self.pl > 0.3 else None}
         return self.state
+
+    def _plane(self, ctx, hands, dt):
+        """The plane: arms spread (wrists >= pl_span_from .. pl_span_full torso lengths apart) ->
+        the disc becomes one wing, banking with the arms. The bank follows the wrist-to-wrist tilt
+        (ctx wing_bank) through a damped spring (pl_period_s, pl_damping): it has a little weight
+        and swings through like a wing instead of jumping with every detection."""
+        p = self.p
+        apart, bank = ctx.get("hands_apart"), ctx.get("wing_bank")
+        target_pl = 0.0
+        if apart is not None and bank is not None and len(hands) == 2:
+            target_pl = _clamp((apart - p["pl_span_from"]) / max(p["pl_span_full"] - p["pl_span_from"], 1e-6))
+            L, R = hands["left"], hands["right"]
+            # wing axis: the two hands 180 deg apart, centred between where they point (the
+            # middle of the two aims), the left tip on the left hand's side
+            la, ra = L.get("aim", L["angle"]), R.get("aim", R["angle"])
+            pa = (ra + ((la - ra + 180.0) % 360.0 - 180.0) / 2.0) % 360.0
+            a1, a2 = (pa + 90.0) % 360.0, (pa - 90.0) % 360.0
+            axis = a1 if _adist(a1, la) <= _adist(a2, la) else a2
+            if self.pl_axis is None or self.pl < 0.05:
+                self.pl_axis = axis
+            else:                                                       # turn the axis smoothly
+                d = (axis - self.pl_axis + 180.0) % 360.0 - 180.0
+                self.pl_axis = (self.pl_axis + d * (1.0 - math.exp(-dt / 0.5))) % 360.0
+        else:
+            bank = 0.0
+        if dt > 0:
+            self.pl += (target_pl - self.pl) * (1.0 - math.exp(-dt / p["pl_level_s"]))
+            target = max(-p["pl_max_bank"], min(p["pl_max_bank"], bank or 0.0)) if target_pl > 0 else 0.0
+            w = 2.0 * math.pi / p["pl_period_s"]
+            acc = w * w * (target - self.pl_bank) - 2.0 * p["pl_damping"] * w * self.pl_vel
+            self.pl_vel += acc * dt
+            self.pl_bank += self.pl_vel * dt
+        if (self.pl > 0.5) != self.pl_on:
+            self.pl_on = self.pl > 0.5
+            self.log("HAND PLAY plane " + ("on" if self.pl_on else "off"))
+
+    def _plane_ball(self, m):
+        """One ball of the wing: height along the wing axis (s = -1 right tip .. +1 left tip),
+        sky colours by height (deep blue low wing -> white -> gold sunlit high wing)."""
+        p = self.p
+        if self.pl_axis is None:
+            return p["pl_mid"], SKY[2]
+        s = math.cos(math.radians(m["angle_deg"] - self.pl_axis)) * self.r_norm[m["id"]]
+        tilt = math.sin(math.radians(self.pl_bank)) / math.sin(math.radians(p["pl_max_bank"]))
+        lift = p["pl_gain"] * tilt * s                                  # -gain .. +gain
+        h = p["pl_mid"] + lift
+        return h, _grad(SKY, 0.5 + lift / (2 * p["pl_gain"]))
+
+    def _manege(self, m, ru, mg):
+        """One ball of the merry-go-round: (height, colour). Horses (mg_horses crests per ring,
+        neighbouring rings offset by half a horse) bob up and down while the whole thing turns with
+        the arm (mg_motor_gear of its rate); fairground lights chase round faster (mg_light_gear),
+        the inner ring the other way; each crest (a horse) wears its own colour."""
+        p = self.p
+        ri = int(round(ru * (len(MG_RINGS) - 1)))
+        n = max(1, int(p["mg_horses"]))
+        rel = (m["angle_deg"] - self.mg_motor) % 360.0
+        phi = n * math.radians(rel) + ri * math.pi
+        h = p["mg_mid"] + p["mg_amp"] * mg * math.sin(phi)
+        pal = MG_RINGS[ri]
+        n_ring = self.ring_n[m["id"]]
+        light = self.mg_light * (-0.7 if ri == 0 else 1.0)
+        k = int(((m["angle_deg"] - light) % 360.0) / (360.0 / n_ring))
+        c = pal[k % len(pal)]
+        bright = 0.35 + 0.65 * mg
+        c = tuple(v * bright for v in c)
+        crest = max(0.0, math.sin(phi)) ** 3
+        horse = MG_HORSES[(int(rel / (360.0 / n)) + 2 * ri) % len(MG_HORSES)]
+        return h, _over(c, horse, crest)
 
 
 def hand_play(m, t, ctx, p):

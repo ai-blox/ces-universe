@@ -226,8 +226,8 @@ function renderVals(){
   const c=S.ctx,rows=[["persons",c.n_persons],["person_x",c.person_x],["person_angle °",c.person_angle],["person_depth m",c.person_depth_m],
     ...HANDS.flatMap(([side])=>{const h=c.hands&&c.hands[side];
       return [[side+" hand x",h&&h.x],[side+" hand angle °",h&&h.angle],[side+" hand height",h&&h.height],
-              [side+" hand reach / speed",h&&h.speed!=null?`${h.reach.toFixed(2)} / ${h.speed.toFixed(1)}`:null]];}),
-    ["hands apart",c.hands_apart],
+              [side+" hand reach / speed",h&&h.speed!=null?`${h.reach.toFixed(2)} / ${h.speed.toFixed(1)}${h.circle?`  circling ${h.circle.toFixed(0)}°/s`:""}`:null]];}),
+    ["hands apart",c.hands_apart],["wing bank °",c.wing_bank],
     ...HANDS.map(([side])=>{const f=c.fingers&&c.fingers[side];
       return [side+" fingers i/m/r/p",f?[f.index,f.middle,f.ring,f.pinky].map(v=>v.toFixed(2)).join(" "):null];}),
     ["middle finger",c.middle_finger_side],
@@ -237,7 +237,7 @@ function renderVals(){
       return [side+" finger gun",g?`${g.armed?"ARMED":"–"}  ${g.shots} shots${g.aim?`  aim ${g.aim.angle.toFixed(0)}° h ${g.aim.height.toFixed(2)}`:""}`:null];})];
   const G=S.game;
   if(G&&"score" in G) rows.push(["hunt",`${G.score} shot  ${G.down} down now`]);
-  if(G&&"n_sparks" in G) rows.push(["hand play",`${G.sparks} sparks${G.both_up?"  BOTH UP":""}${G.together?"  TOGETHER":""}  (${G.n_sparks} sparks, ${G.n_bursts} bursts)`]);
+  if(G&&"n_sparks" in G) rows.push(["hand play",`${G.sparks} sparks${G.both_up?"  BOTH UP":""}${G.together?"  TOGETHER":""}${G.manege?`  MANEGE ${G.manege}°/s`:""}${G.plane!=null?`  PLANE bank ${G.plane}°`:""}  (${G.n_sparks} sparks, ${G.n_bursts} bursts)`]);
   const L=S.lights;
   const sp=L&&L.strip_port;
   if(L) rows.push(["light strip",L.strip?`${L.strip} (${L.strip_on} on)`:"off"],

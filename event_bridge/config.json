@@ -47,6 +47,11 @@
     "hand_play_min_height": 0.15,
     "hand_play_speed": 2.0,
     "hand_play_off_frames": 25,
+    "circle_window_s": 1.5,
+    "circle_min_deg": 300,
+    "circle_min_r": 0.4,
+    "circle_off_frames": 20,
+    "gun_after_circle_s": 2.0,
     "watch_objects": ["cell_phone", "cup", "bottle"]
   },
 
