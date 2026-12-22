@@ -1,0 +1,124 @@
+{
+  "motors": {
+    "2": {
+      "lower_deg": 45.0,
+      "upper_deg": 760.81,
+      "written_at": "2026-12-22 14:06:42"
+    },
+    "3": {
+      "lower_deg": 45.0,
+      "upper_deg": 770.28,
+      "written_at": "2026-12-22 14:06:48"
+    },
+    "4": {
+      "lower_deg": 45.0,
+      "upper_deg": 736.48,
+      "written_at": "2026-12-22 14:06:54"
+    },
+    "5": {
+      "lower_deg": 45.0,
+      "upper_deg": 710.13,
+      "written_at": "2026-12-22 14:07:01"
+    },
+    "6": {
+      "lower_deg": 45.0,
+      "upper_deg": 759.24,
+      "written_at": "2026-12-22 14:07:06"
+    },
+    "7": {
+      "lower_deg": 45.0,
+      "upper_deg": 753.87,
+      "written_at": "2026-12-22 14:07:12"
+    },
+    "8": {
+      "lower_deg": 45.0,
+      "upper_deg": 714.21,
+      "written_at": "2026-12-22 14:07:17"
+    },
+    "9": {
+      "lower_deg": 45.0,
+      "upper_deg": 768.75,
+      "written_at": "2026-12-22 14:07:22"
+    },
+    "10": {
+      "lower_deg": 45.0,
+      "upper_deg": 768.59,
+      "written_at": "2026-12-22 14:07:28"
+    },
+    "11": {
+      "lower_deg": 45.0,
+      "upper_deg": 769.0,
+      "written_at": "2026-12-22 14:07:33"
+    },
+    "12": {
+      "lower_deg": 45.0,
+      "upper_deg": 657.85,
+      "written_at": "2026-12-22 14:07:39"
+    },
+    "13": {
+      "lower_deg": 45.0,
+      "upper_deg": 756.06,
+      "written_at": "2026-12-22 14:07:45"
+    },
+    "14": {
+      "lower_deg": 45.0,
+      "upper_deg": 769.59,
+      "written_at": "2026-12-22 14:07:51"
+    },
+    "15": {
+      "lower_deg": 45.0,
+      "upper_deg": 776.29,
+      "written_at": "2026-12-22 14:07:56"
+    },
+    "16": {
+      "lower_deg": 45.0,
+      "upper_deg": 670.01,
+      "written_at": "2026-12-22 14:08:02"
+    },
+    "17": {
+      "lower_deg": 45.0,
+      "upper_deg": 757.5,
+      "written_at": "2026-12-22 14:08:08"
+    },
+    "18": {
+      "lower_deg": 45.0,
+      "upper_deg": 770.52,
+      "written_at": "2026-12-22 14:08:13"
+    },
+    "19": {
+      "lower_deg": 45.0,
+      "upper_deg": 768.59,
+      "written_at": "2026-12-22 14:08:19"
+    },
+    "20": {
+      "lower_deg": 45.0,
+      "upper_deg": 765.34,
+      "written_at": "2026-12-22 14:08:26"
+    },
+    "21": {
+      "lower_deg": 45.0,
+      "upper_deg": 774.0,
+      "written_at": "2026-12-22 14:08:31"
+    },
+    "22": {
+      "lower_deg": 45.0,
+      "upper_deg": 768.43,
+      "written_at": "2026-12-22 14:08:37"
+    },
+    "23": {
+      "lower_deg": 45.0,
+      "upper_deg": 765.92,
+      "written_at": "2026-12-22 14:08:43"
+    },
+    "24": {
+      "lower_deg": 45.0,
+      "upper_deg": 771.07,
+      "written_at": "2026-12-22 14:08:49"
+    },
+    "25": {
+      "lower_deg": 45.0,
+      "upper_deg": 752.31,
+      "written_at": "2026-12-22 14:08:55"
+    }
+  }
+}

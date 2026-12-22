@@ -1,0 +1,8 @@
+# Control screen: Waveshare ESP32-S3-LCD-3.16 on its native USB port (USB-Serial-JTAG, 303a:1001)
+# -> /dev/control_screen, whatever ttyACM number it gets. Read by ../../control/screen.py.
+# Matched by USB ID, not by serial, so a replacement board works without editing this file
+# (303a:1001 is the stock ID of any ESP32-S3 on its native USB; the LED strip is 303a:a1b2).
+# ID_MM_DEVICE_IGNORE: ModemManager must not probe it with AT commands.
+# Installed on the target as /etc/udev/rules.d/93-control-screen.rules (/etc is a persistent overlay):
+#   udevadm control --reload && udevadm trigger -s tty
+SUBSYSTEM=="tty", ATTRS{idVendor}=="303a", ATTRS{idProduct}=="1001", SYMLINK+="control_screen", MODE="0660", GROUP="dialout", ENV{ID_MM_DEVICE_IGNORE}="1"

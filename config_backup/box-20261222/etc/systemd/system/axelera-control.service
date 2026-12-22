@@ -1,0 +1,22 @@
+# control.py at boot: web page :8070, ESP32-S3 screen, autostart (CAN check -> calibrate? -> AI + bridge).
+# Install on the target:
+#   cp /home/root/axelera/control/axelera-control.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now axelera-control
+# Don't also run control.py by hand (port 8070 and the screen's serial port are taken).
+[Unit]
+Description=Installation control (web :8070, screen, autostart)
+After=network.target docker.service
+Wants=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/root/axelera/control
+ExecStart=/usr/bin/python3 -u /home/root/axelera/control/control.py --autostart
+# only control.py itself is stopped / restarted: a bridge it started keeps running
+# (after a restart the autostart sees it and skips the CAN check)
+KillMode=process
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

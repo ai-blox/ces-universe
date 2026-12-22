@@ -1,0 +1,7 @@
+# CAN USB adapters (gs_usb / candleLight 1d50:606f): fixed names by serial number + 1 Mbit/s.
+#   0038003A4730510220353346 -> can0
+#   003300435550530F20303731 -> can1
+# (map and bitrate in can-names.sh; any other CAN adapter gets the next free canN, also 1 Mbit/s)
+# Installed on the target as /etc/udev/rules.d/90-can.rules + /etc/udev/can-names.sh
+# (/etc persists; /home is an overlay mounted later). Replaces the old 90-canable.rules.
+SUBSYSTEM=="net", ACTION=="add", ATTR{type}=="280", RUN+="/etc/udev/can-names.sh %k"

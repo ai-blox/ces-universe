@@ -1,0 +1,19 @@
+# Static address for the laptop port: the onboard Ethernet port with MAC 00:07:32:cf:5e:b6
+# (eth1 today). Matched by MAC, not by name, so it stays on that port whatever the kernel calls it.
+# A laptop on that port: static 10.42.0.x/24 (e.g. 10.42.0.10), then http://10.42.0.100:8070/
+# No gateway, no DHCP: the internet stays on eth0. The address is set even without a cable.
+# Installed on the target as /etc/systemd/network/10-lan-static.network (/etc persists);
+# it sorts before /lib/systemd/network/80-wired.network (DHCP on every port), so it wins for this port.
+# NetworkManager leaves this port alone: 90-lan-static-unmanaged.conf.
+[Match]
+MACAddress=00:07:32:cf:5e:b6
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address=10.42.0.100/24
+DHCP=no
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+ConfigureWithoutCarrier=yes
