@@ -23,6 +23,8 @@ Usage (inside the Voyager SDK container, venv activated):
     python pose_json_stream.py --network yolo26spose-coco-onnx    # pose only (no objects / depth)
 
 Parallel networks: models/pose-dets-depth.yaml (default), models/pose-det-depth.yaml (see tools/metis/link_builds.sh).
+Person ids are stable: a person keeps the same "id" while seen (box overlap from frame to frame,
+held --track-hold s through a dropout), persons listed by id. See PersonIds.
 Per frame JSON: persons (+hands, face/smile, depth_m), objects (label, score, box, depth_m),
 depth (summary of the depth map: size, center_m, ...).
 """
@@ -72,6 +74,9 @@ def parse_args():
                    help="let the SDK pipeline drop results Python can't take in time instead of "
                         "stalling (keeps latency low under load; default on)")
     p.add_argument("--min-score", type=float, default=0.0, help="drop persons below this score")
+    p.add_argument("--track-hold", type=float, default=1.0,
+                   help="stable person ids: keep a person's id through this many seconds unseen "
+                        "(0 = no tracking, ids are the network's order)")
     p.add_argument("--det-min-score", type=float, default=0.0,
                    help="drop detected objects below this score (the network already uses 0.4)")
     p.add_argument("--det-persons", action=argparse.BooleanOptionalAction, default=True,
@@ -220,6 +225,68 @@ def frame_to_dict(frame_result, sources, min_score, det_min_score=0.0, det_perso
 
 
 # ----------------------------------------------------------------------------- image -> BGR
+
+def _iou(a, b):
+    ix = max(0.0, min(a["x2"], b["x2"]) - max(a["x1"], b["x1"]))
+    iy = max(0.0, min(a["y2"], b["y2"]) - max(a["y1"], b["y1"]))
+    inter = ix * iy
+    union = (a["x2"] - a["x1"]) * (a["y2"] - a["y1"]) + (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+class PersonIds:
+    """Stable person ids for one camera: the pose network lists persons in no fixed order, so
+    person["id"] (its index) swaps between people from frame to frame. Each person is matched to the
+    track whose last box overlaps it most (IoU >= min_iou, or centre within max_jump box widths,
+    greedy best-first) and takes that track's id; unmatched persons get the lowest free id. A track
+    survives hold_s without a match (pose dropout, occlusion), so a person keeps their id through a
+    short miss. Persons are listed by id: persons[0] is the person seen longest (lowest id)."""
+
+    def __init__(self, hold_s=1.0, min_iou=0.25, max_jump=0.5):
+        self.hold_s, self.min_iou, self.max_jump = hold_s, min_iou, max_jump
+        self.tracks = {}          # id -> {"box", "seen"}
+
+    def _fit(self, tb, b):
+        """Match score of box b to track box tb, None = no match."""
+        iou = _iou(tb, b)
+        tw = max(tb["x2"] - tb["x1"], 1.0)
+        jump = abs((b["x1"] + b["x2"]) / 2 - (tb["x1"] + tb["x2"]) / 2) / tw
+        if iou >= self.min_iou or jump <= self.max_jump:
+            return iou - 0.2 * jump
+        return None
+
+    def assign(self, persons, now, dup_iou=0.7):
+        """Sets person["id"] in place, sorts persons by id. Drops duplicate detections first (two
+        boxes of the same person, IoU >= dup_iou: the lower score goes), else they fight for one id."""
+        keep = []
+        for p in sorted(persons, key=lambda p: -(p.get("score") or 0)):
+            if not p.get("box") or all(not q.get("box") or _iou(p["box"], q["box"]) < dup_iou for q in keep):
+                keep.append(p)
+        persons[:] = keep
+        self.tracks = {i: t for i, t in self.tracks.items() if now - t["seen"] <= self.hold_s}
+        pairs = []
+        for k, p in enumerate(persons):
+            if p.get("box"):
+                for i, t in self.tracks.items():
+                    s = self._fit(t["box"], p["box"])
+                    if s is not None:
+                        pairs.append((s, k, i))
+        got, used = {}, set()
+        for s, k, i in sorted(pairs, reverse=True):
+            if k not in got and i not in used:
+                got[k] = i
+                used.add(i)
+        for k, p in enumerate(persons):
+            i = got.get(k)
+            if i is None:
+                i = next(n for n in range(len(self.tracks) + len(persons) + 1) if n not in self.tracks)
+            if p.get("box"):
+                self.tracks[i] = {"box": p["box"], "seen": now}
+            else:
+                self.tracks.setdefault(i, {"box": {"x1": 0, "y1": 0, "x2": 0, "y2": 0}, "seen": now})
+            p["id"] = i
+        persons.sort(key=lambda p: p["id"])
+
 
 def to_bgr(a, color_format, w, h):
     """Convert a raw frame array (axelera Image.asarray()) to a BGR numpy array."""
@@ -522,7 +589,7 @@ function draw(ctx,bmp,m){
   ctx.lineWidth=3;
   m.persons.forEach((p,i)=>{
     if(p.score!==null && p.score<ms) return;
-    const c=COL[i%COL.length]; ctx.strokeStyle=c; ctx.fillStyle=c;
+    const c=COL[(p.id??i)%COL.length]; ctx.strokeStyle=c; ctx.fillStyle=c;
     if($("bx").checked && p.box){const b=p.box;ctx.lineWidth=2;ctx.strokeRect(b.x1,b.y1,b.x2-b.x1,b.y2-b.y1);
       ctx.font="14px sans-serif";ctx.fillText((p.score??0).toFixed(2)+dist(p.depth_m),b.x1+3,b.y1+15);ctx.lineWidth=3;}
     const k=KP.map(n=>p.keypoints[n]); const ok=q=>q&&(q.conf===undefined||q.conf>=kc);
@@ -839,11 +906,16 @@ def main():
         stream.stop()
     signal.signal(signal.SIGTERM, stop)
 
+    person_ids = {}   # stream id -> PersonIds
     try:
         for frame_result in stream:
             t_loop = time.time()
             sid = frame_result.stream_id
             d = frame_to_dict(frame_result, args.sources, args.min_score, args.det_min_score, args.det_persons)
+            if args.track_hold > 0:
+                if sid not in person_ids:
+                    person_ids[sid] = PersonIds(hold_s=args.track_hold)
+                person_ids[sid].assign(d["persons"], t_loop)
             if 0 <= sid < len(slots):
                 timing = {"src": frame_result.src_timestamp, "sink": frame_result.sink_timestamp,
                           "loop": t_loop}

@@ -40,7 +40,12 @@ hands = {"left": {"x", "angle", "height"} | None, "right": ...} (smoothed; None 
 Hand height: 0 = wrist at hip level, 1 = wrist hand_full_up_torso torso lengths above the shoulders
 (arm stretched up), measured in torso lengths so it does not depend on the distance to the camera.
 left / right are the person's own sides (COCO keypoints), not the image sides.
-The "main person" is the one with the largest box.
+The "main person" sticks: the first one is the largest box, then each frame the main person is
+the box that overlaps the previous one (IoU >= main_min_iou, or its centre within main_max_jump
+box widths), whatever the stream's person ids or order. If the main person is not found (pose
+dropout, occlusion) the last values are held for main_hold_s instead of jumping to someone else;
+after that the largest box becomes the main person. Someone else takes over only when their box
+stays main_switch_ratio times bigger for main_switch_s (stepping in front of the player).
 
 Direction tuning (direction.json next to this file, written by ../control, re-read while running):
     {"zero_deg": 0.0, "mirror": false}
@@ -113,7 +118,8 @@ class Detector:
         self._hw = {"hist": {}, "checked": {}, "peaks": [], "last_t": -1e18, "n": 0, "x": {}}   # human wave
         self.conds["human_wave"] = Debounced(1, c.get("hw_hold_frames", 60))   # on at a wave, held ~2-3 s
         self.g_state, self.g_low_t, self.g_start = "down", None, None
-        self.disabled = set()      # conditions forced off (from the debug UI)
+        self._main = {"box": None, "seen": -1e18, "bigger_t": None, "switches": 0}   # sticky main person
+        self.disabled = set()     # conditions forced off (from the debug UI)
         self.raw = {}              # last raw (not debounced) value of each condition
         self.debug = {}            # what the last frame was reduced to: main person, wrists, ...
         self.direction, self._dir_mtime, self._dir_checked = load_direction(), None, 0.0
@@ -439,6 +445,45 @@ class Detector:
         g["state"] = self.g_state
         return done
 
+    def _pick_main(self, persons, ts):
+        """Sticky main person (see the module doc). Returns (person | None, holding)."""
+        c, st = self.c, self._main
+        boxed = [p for p in persons if p.get("box")]
+        largest = max(boxed, key=lambda p: _area(p["box"]), default=None)
+        prev, main = st["box"], None
+        if prev is None:
+            main = largest
+        else:
+            pw, best = max(prev["x2"] - prev["x1"], 1.0), None
+            for p in boxed:
+                iou = _iou(prev, p["box"])
+                jump = abs(_cx(p["box"]) - _cx(prev)) / pw          # centre shift, in box widths
+                if iou >= c.get("main_min_iou", 0.2) or jump <= c.get("main_max_jump", 0.5):
+                    s = iou - 0.2 * jump
+                    if best is None or s > best:
+                        main, best = p, s
+            if main is None:
+                if ts - st["seen"] <= c.get("main_hold_s", 0.7):
+                    return None, True                               # lost a moment: hold
+                main = largest                                      # gone: start over
+                if main is not None:
+                    st["switches"] += 1
+            elif largest is not None and largest is not main and \
+                    _area(largest["box"]) >= c.get("main_switch_ratio", 2.0) * _area(main["box"]):
+                st["bigger_t"] = st["bigger_t"] or ts
+                if ts - st["bigger_t"] >= c.get("main_switch_s", 1.5):   # someone stays well in front
+                    main = largest
+                    st["switches"] += 1
+            else:
+                st["bigger_t"] = None
+        if main is None:
+            st["box"] = None
+        else:
+            if main is largest:
+                st["bigger_t"] = None
+            st["box"], st["seen"] = main["box"], ts
+        return main, False
+
     def update(self, d):
         """Feed one /meta frame. Returns a list of (condition, 'start'|'end') transitions."""
         if d.get("stream_id", 0) != self.camera:
@@ -450,8 +495,15 @@ class Detector:
         w, h = d.get("size") or (640, 480)
         raw = {n: False for n in self.conds}
         ctx["n_persons"] = len(persons)
-        main = max(persons, key=lambda p: _area(p.get("box")), default=None)
-        if main is not None:
+        main, holding = self._pick_main(persons, d.get("ts") or time.time())
+        self.debug["main_switches"] = self._main["switches"]
+        if holding:
+            # main person briefly lost: keep the last values (ctx untouched), no new pulses
+            for n in self.conds:
+                if not n.startswith("object:"):
+                    raw[n] = self.raw.get(n, False) and n not in ("both_hands_wave", "human_wave")
+            self.debug["main_held"] = True
+        elif main is not None:
             self.debug["main"] = main.get("id")
             raw["person"] = True
             b = main.get("box")
@@ -518,3 +570,15 @@ def _kp(kp, name, min_conf=0.3):
 
 def _area(b):
     return (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]) if b else 0.0
+
+
+def _cx(b):
+    return (b["x1"] + b["x2"]) / 2
+
+
+def _iou(a, b):
+    ix = max(0.0, min(a["x2"], b["x2"]) - max(a["x1"], b["x1"]))
+    iy = max(0.0, min(a["y2"], b["y2"]) - max(a["y1"], b["y1"]))
+    inter = ix * iy
+    union = _area(a) + _area(b) - inter
+    return inter / union if union > 0 else 0.0

@@ -41,7 +41,19 @@ the **outer ring** and can1 the **two inner rings**.
    up one after the other (which motor, its angle and current).
 3. **Start** the bridge (`--sink`, default motors). The AI is not started here: systemd starts it
    at boot (`axelera-autostart`), the screen only shows its state. Then the screen shows
-   the status; if the bridge stops, a press starts it again.
+   the status and the animation playing; if the bridge stops, a press starts it again.
+4. **Stop the bridge from the screen**: hold BOOT on the "System running" page -> "Stop the event
+   bridge?" (a bar counts 8 s down): press = stop it, wait = nothing happens. Only the bridge stops
+   (SIGTERM: motors stopped where they are, lights off); the AI keeps running, and no CAN check /
+   calibration runs again. The "Bridge stopped" page then offers press = start it again. Also
+   with `--no-autostart`.
+5. **Camera page**: press BOOT on the "System running" page -> the camera picture (416x312, ~3
+   per second, `camview.py`) with the person the bridge follows in a thick yellow box + skeleton
+   ("P<id>", ids stable from the AI stream), the others in grey; on the right "Person <id>", how many
+   people are in view, score / distance, what the bridge plays. Press = back, hold = "Stop the event
+   bridge?"; back by itself after 5 min. Needs the screen firmware with the camera page
+   (`cam` command) and cv2 + numpy on the box (there). Pictures come from the AI's `/bin/<camera>`
+   and the main person from the bridge's `/api/state` (no bridge: the largest box).
 
 Needs `../esp32-s3-lcd/host/service/lcd_link.py` on the target (the screen link) and the udev rule
 `../esp32-s3-lcd/host/93-control-screen.rules` in `/etc/udev/rules.d/`: the screen (303a:1001) is

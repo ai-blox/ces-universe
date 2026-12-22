@@ -102,7 +102,7 @@ Deploy from the PC: `tar czf /tmp/eb.tgz --exclude=__pycache__ event_bridge && s
 http://127.0.0.1:8090/ while `bridge.py` runs:
 
 - **Camera & tracking**: the device's video (`/video/<camera>.mjpg`, can be switched off) with what the
-  bridge uses drawn over it: main person (yellow, the largest box), other or low-score persons (grey),
+  bridge uses drawn over it: main person (yellow, sticky: see below), other or low-score persons (grey),
   skeleton, hand points, face + smile, watched objects (blue) vs others (grey, dashed),
   the wrists (left orange, right pink; bold circle + vertical line when the hand is up) and the
   L / R hand height bars with the "up" threshold line.
@@ -158,6 +158,11 @@ video width / `meta.size[0]` to draw on the video.
    `both_hands_wave` (pulse), `middle_finger`, `finger_gun`, `smile`, `object:<label>` for each label in `watch_objects`.
    Left / right are the person's own sides (a person facing the camera has the left hand on the image right).
    Each change is logged as `EVENT <condition> start|end`.
+   Everything follows the **main person**, who sticks: first the largest box, then each frame the
+   box overlapping the previous one (IoU >= `main_min_iou` or centre within `main_max_jump` box
+   widths), whatever the stream's ids. Lost (pose dropout) = last values held `main_hold_s` (no jump
+   to someone in the background); then the largest box again. Someone else takes over only by
+   staying `main_switch_ratio` x bigger for `main_switch_s` (stepping in front of the player).
 2. **Rules** (`config.json`): `when` a condition is active, play an `effect`.
    `mode: "while"` = as long as the condition holds; `mode: "once"` = for `duration_s` after it starts.
    The active rule with the highest `priority` wins (ties: the most recent). Nothing active -> `idle`.

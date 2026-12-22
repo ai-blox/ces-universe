@@ -6,6 +6,8 @@ The board's "control" page (firmware ../esp32-s3-lcd/firmware) has:
     mac:xx:xx:.. (default: eth0 and the static laptop port, MAC 00:07:32:cf:5e:b6 = 10.42.0.100,
     ../tools/network), so the right port is shown whatever the kernel names it,
   - a title, a text, an optional progress bar and a button hint, set with Screen.show().
+The board's "camera" page (set_page("cam")): a small JPEG on the left (camview.py sends the
+tracked person a few times a second, cam()), title / text / hint on its right.
 The BOOT button of the board (GPIO0) answers questions: a short press and a long press (held
 1.5 s) come back as {"evt":"button","press":"short"|"long"} lines -> Screen.wait_press().
 
@@ -14,6 +16,7 @@ The link (../esp32-s3-lcd/host/service/lcd_link.py) opens the USB serial port wi
 the board and reconnects after an unplug. Without data for 5 s the board falls back to its boot
 animation, so this thread sends something every second. Standard library only.
 """
+import base64
 import fcntl
 import os
 import queue
@@ -32,6 +35,8 @@ TICK_S = 0.05
 IPS_EVERY_S = 1.0
 RESEND_EVERY_S = 5.0      # title / text / hint again (covers a board reset)
 RECONNECT_S = 2.0
+CAM_PART = 6000           # base64 chars per "cam" line (the board reads lines of up to 8 KB)
+CAM_ACK_S = 1.5           # wait this long for the board's answer to a piece
 
 
 def resolve(spec):
@@ -94,6 +99,11 @@ class Screen(threading.Thread):
         self.msg = {"title": "Control", "text": "", "hint": ""}
         self.dirty = True
         self.presses = queue.Queue()
+        self.page = "ctl"                  # "ctl" (control page) or "cam" (camera page)
+        self.cam_msg = {"title": "Camera", "text": "", "hint": ""}
+        self.cam_jpeg = None               # next picture to send (bytes), None = nothing new
+        self.cam_dirty = False
+        self.cam_sent = 0                  # pictures sent (stats)
 
     # --- what the screen shows ---
     def show(self, title, text="", hint="", bar=None, bar_text=""):
@@ -106,6 +116,59 @@ class Screen(threading.Thread):
         with self.lock:
             if m != self.msg:
                 self.msg, self.dirty = m, True
+
+    def set_page(self, page):
+        """'ctl' = the control page (show()), 'cam' = the camera page (cam())."""
+        with self.lock:
+            if page != self.page:
+                self.page = page
+                self.dirty = self.cam_dirty = True
+
+    def cam(self, jpeg=None, title=None, text=None, hint=None):
+        """Camera page: a baseline JPEG (<= 416x312; only the newest one waiting is sent) and/or
+        the title / text / hint on its right (None = unchanged)."""
+        with self.lock:
+            for k, v in (("title", title), ("text", text), ("hint", hint)):
+                if v is not None and self.cam_msg[k] != str(v):
+                    self.cam_msg[k] = str(v)[:400 if k == "text" else 80]
+                    self.cam_dirty = True
+            if jpeg is not None:
+                self.cam_jpeg = jpeg
+
+    def _send_cam(self, jpeg):
+        """One picture as CAM_PART-char base64 pieces (the board's line limit), each sent after
+        the board answered the previous one: its USB receive buffer (4 KB) overflows, losing
+        bytes, if a piece comes in while it decodes / draws. False = not shown."""
+        b = base64.b64encode(jpeg).decode()
+        parts = [b[i:i + CAM_PART] for i in range(0, len(b), CAM_PART)] or [""]
+        # ping first: its pong comes once the board has handled everything sent before (the
+        # ips / msg lines wait for the display while it draws: a piece then would overflow)
+        steps = [({"cmd": "ping"}, "pong")]
+        steps += [({"cmd": "cam", "part": k, "of": len(parts), "data": p}, "cam") for k, p in enumerate(parts)]
+        for obj, answer in steps:
+            if not self.link.send(obj, wait_s=1.0):
+                return False
+            end = time.monotonic() + CAM_ACK_S
+            while True:
+                replies = []
+                self._poll_events(replies)
+                if answer == "cam":
+                    bad = next((r for r in replies if not r.get("ok")), None)
+                    if bad is not None:
+                        print(f"screen: camera picture refused: {bad.get('err')}", flush=True)
+                        return False
+                if any(r.get("cmd") == answer for r in replies):
+                    break
+                if time.monotonic() > end or not self.link.connected:
+                    return False         # no answer (old firmware?): drop this picture
+                time.sleep(0.002)
+        self.cam_sent += 1
+        return True
+
+    def _poll_events(self, replies=None):
+        for ev in self.link.events(replies):
+            if ev.get("evt") == "button" and ev.get("press") in ("short", "long"):
+                self.presses.put(ev["press"])
 
     @property
     def connected(self):
@@ -143,12 +206,18 @@ class Screen(threading.Thread):
                 with self.lock:
                     send = self.dirty or now >= next_resend
                     msg, self.dirty = dict(self.msg), False
-                if send:
-                    self.link.send({"cmd": "msg", **msg})
+                    cam = self.page == "cam"
+                    send_cam = cam and (self.cam_dirty or send)
+                    cam_msg, self.cam_dirty = dict(self.cam_msg), False
+                    jpeg, self.cam_jpeg = self.cam_jpeg, None
+                if send:   # the control page keeps its text while the camera page is shown
+                    self.link.send({"cmd": "msg", **msg, "show": not cam})
                     next_resend = now + RESEND_EVERY_S
-                for ev in self.link.events():
-                    if ev.get("evt") == "button" and ev.get("press") in ("short", "long"):
-                        self.presses.put(ev["press"])
+                if cam and jpeg is not None:     # first: an older reply must not pass for its answer
+                    self._send_cam(jpeg)
+                if send_cam:
+                    self.link.send({"cmd": "cam", **cam_msg, "show": True})
+                self._poll_events()
                 if not self.link.connected:
                     print("screen: disconnected", flush=True)
             time.sleep(TICK_S)

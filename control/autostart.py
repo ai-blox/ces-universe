@@ -17,6 +17,12 @@
      (axelera-autostart.service); the screen only shows its state.
   4. Then the screen shows what runs and the animation the bridge plays now ("Playing: <rule>
      (<effect>)", from its /api/state, every second); if the bridge stops, BOOT press starts it again.
+     BOOT hold while it runs: "Stop the event bridge?" (press = yes within 8 s, else nothing):
+     stops only the bridge (its motors stop), not the AI; no CAN check / calibration again; then
+     press = start it again. Works with --no-autostart too.
+     BOOT press while it runs: the camera page (camview.py): the picture with the person the
+     bridge follows boxed, ~3 pictures/s; press = back, hold = "Stop the event bridge?";
+     back by itself after camera_s (5 min).
 
 The web page keeps working meanwhile; a job started from it makes the autostart wait.
 """
@@ -26,6 +32,8 @@ import re
 import threading
 import time
 import urllib.request
+
+from camview import CamView
 
 ASK_HINT = "press or wait = YES    hold = NO"
 # what the screen calls each bus
@@ -54,13 +62,17 @@ INIT_ARGS = ["--speed", "350", "--max-current", "1.2", "--backoff", "45", "--bot
 
 class Autostart(threading.Thread):
     def __init__(self, screen, svc, job, start_job, start_bridge, buses, reads=100,
-                 ask_timeout=20.0, retry_s=30.0, sink="motors", auto=True, bridge_port=8090):
+                 ask_timeout=20.0, retry_s=30.0, sink="motors", auto=True, bridge_port=8090,
+                 ai_port=8080, camera_s=300.0):
         super().__init__(daemon=True, name="autostart")
         self.screen, self.svc, self.job = screen, svc, job
+        self.cam = CamView(screen, ai_port=ai_port, bridge_port=bridge_port) if screen else None
+        self.camera_s = camera_s
         self.start_job, self.start_bridge = start_job, start_bridge
         self.buses, self.reads, self.sink = buses, reads, sink
         self.ask_timeout, self.retry_s, self.auto = ask_timeout, retry_s, auto
         self.bridge_port = bridge_port
+        self.stopped_here = False        # the bridge was stopped from the screen: offer to start it
         self.step = "idle"
         self.detail = ""
 
@@ -260,6 +272,56 @@ class Autostart(threading.Thread):
             return f"idle ({effect})"
         return rule if rule.replace(" ", "_") == effect else f"{rule} ({effect})"
 
+    def ask_stop_bridge(self):
+        """BOOT held on the running page: confirm, then stop only the bridge (SIGTERM: it stops
+        its motors). The AI, the CAN check and the calibration are not touched; the "Bridge
+        stopped" page then offers to start it again (press)."""
+        self.clear_presses()
+        wait = 8.0
+        end = time.time() + wait
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                self.say("running", "Not stopped", "the bridge keeps running")
+                time.sleep(1)
+                return
+            self.say("confirm stop", "Stop the event bridge?",
+                     "motors stop where they are, lights off\nthe AI keeps running",
+                     "press = YES, stop    wait = no", bar=left / wait, bar_text=f"{left:.0f} s")
+            p = self.wait_press(min(0.25, left))
+            if p == "short":
+                break
+            if p == "long":                               # still holding / held again: ignore
+                continue
+        self.say("stopping", "Stopping the bridge", "motors stop...")
+        try:
+            msg = self.svc.stop("bridge")
+        except Exception as e:                            # noqa: BLE001  (show it, keep the screen alive)
+            msg = f"stop failed: {e}"
+        self.stopped_here = True
+        print(f"autostart: bridge stopped from the screen: {msg}", flush=True)
+        self.say("stopped", "Bridge stopped", str(msg), "press = start bridge")
+        time.sleep(2)
+
+    def camera(self):
+        """Camera page (camview.py): the tracked person, a few pictures a second, until a BOOT
+        press (back) or hold (returned: the caller asks to stop the bridge), or camera_s s."""
+        self.clear_presses()
+        self.step, self.detail = "camera", ""
+        print("autostart: camera page on", flush=True)
+        self.cam.start_view()
+        self.screen.set_page("cam")
+        end = time.monotonic() + self.camera_s
+        p = None
+        try:
+            while p is None and time.monotonic() < end:
+                p = self.wait_press(0.5)
+        finally:
+            self.cam.stop_view()
+            self.screen.set_page("ctl")
+            print(f"autostart: camera page off ({self.screen.cam_sent} pictures sent)", flush=True)
+        return p
+
     def monitor(self):
         while True:
             st = self.svc.status()
@@ -270,9 +332,18 @@ class Autostart(threading.Thread):
                 lines.insert(0, f"Playing: {self.playing() or '-'}")
             if self.job.running():
                 lines.append(f"job: {self.job.name}")
-            if br["running"] or not self.auto:
-                self.say("running" if br["running"] else "ready",
-                         "System running" if br["running"] else "Control ready", "\n".join(lines))
+            if br["running"]:
+                self.say("running", "System running", "\n".join(lines),
+                         "press = camera    hold = stop the bridge" if self.cam else "hold = stop the bridge")
+                p = self.wait_press(1)
+                if p == "short" and self.cam:
+                    if self.camera() == "long" and self.svc.status()["bridge"]["running"]:
+                        self.ask_stop_bridge()
+                elif p == "long":
+                    self.ask_stop_bridge()
+                continue
+            if not self.auto and not self.stopped_here:
+                self.say("ready", "Control ready", "\n".join(lines))
                 time.sleep(1)
                 continue
             self.say("stopped", "Bridge stopped", "\n".join(lines), "press = start bridge")
