@@ -6,6 +6,8 @@ Runs on the device at `192.168.7.137` (see `info.txt`):
 
 Prints one JSON line per frame and serves a viewer at http://192.168.7.137:8080/.
 The control page is at http://192.168.7.137:8070/ (see `control/README.md`).
+**User manual** (starting and using the installation, small screen, web pages, finding a failed motor):
+[`docs/manual/MANUAL.md`](docs/manual/MANUAL.md).
 
 ## Layout
 
@@ -22,6 +24,7 @@ The control page is at http://192.168.7.137:8070/ (see `control/README.md`).
 | `motor/` | RMD motors over CAN (see `motor/README.md`) |
 | `motor-simulator/` | 3D motor simulator |
 | `light_bulbs/`, `led_strip/` | DMX lights and LED strip |
+| `docs/manual/` | user manual with screenshots (`img/`) |
 | `tools/` | autostart service, performance governor, Metis link script, ONNX -> RKNN conversion |
 
 ## Deploy

@@ -40,6 +40,8 @@ hands = {"left": {"x", "angle", "height"} | None, "right": ...} (smoothed; None 
 Hand height: 0 = wrist at hip level, 1 = wrist hand_full_up_torso torso lengths above the shoulders
 (arm stretched up), measured in torso lengths so it does not depend on the distance to the camera.
 left / right are the person's own sides (COCO keypoints), not the image sides.
+A person farther than max_person_distance_m (their depth_m, from the depth network) is ignored
+everywhere, as if not there (a person without a depth is kept). Unset / null = no limit.
 The "main person" sticks: the first one is the largest box, then each frame the main person is
 the box that overlaps the previous one (IoU >= main_min_iou, or its centre within main_max_jump
 box widths), whatever the stream's person ids or order. If the main person is not found (pose
@@ -48,9 +50,13 @@ after that the largest box becomes the main person. Someone else takes over only
 stays main_switch_ratio times bigger for main_switch_s (stepping in front of the player).
 
 Direction tuning (direction.json next to this file, written by ../control, re-read while running):
-    {"zero_deg": 0.0, "mirror": false}
-mirror swaps the image left/right inside camera_angle_range (the arm sweeps the other way round),
-then zero_deg is added to every angle (person and hands). No file = no change.
+    {"zero_deg": 0.0, "mirror": false, "gain_left": 1.0, "gain_right": 1.0}
+gain_left / gain_right first stretch (> 1) or shrink (< 1) the angles on that half of the camera
+image (left / right as in the video), from the image centre: a person / hand at 0.3 of the width
+with gain_left 1.2 counts as at 0.5 - 0.2 x 1.2 = 0.26 (lens distortion, a camera not centred, the
+AI's boxes drifting at the edges). Then mirror swaps the image left/right inside
+camera_angle_range (the arm sweeps the other way round), then zero_deg is added to every angle
+(person and hands). No file = no change.
 """
 
 import collections
@@ -65,15 +71,27 @@ from hand_open import facing, openness  # noqa: E402
 
 SIDES = ("left", "right")
 DIRECTION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "direction.json")
-DIRECTION_DEFAULT = {"zero_deg": 0.0, "mirror": False}
+DIRECTION_DEFAULT = {"zero_deg": 0.0, "mirror": False, "gain_left": 1.0, "gain_right": 1.0}
+GAIN_RANGE = (0.2, 5.0)
+
+
+def _gain(v):
+    """A correction factor, clamped; a bad one = 1.0 (keeps zero / mirror of the same file)."""
+    try:
+        g = float(v)
+    except (TypeError, ValueError):
+        return 1.0
+    return min(max(g, GAIN_RANGE[0]), GAIN_RANGE[1]) if math.isfinite(g) else 1.0
 
 
 def load_direction(path=None):
-    """{"zero_deg", "mirror"} from direction.json; defaults for a missing / bad file or key."""
+    """{"zero_deg", "mirror", "gain_left", "gain_right"} from direction.json; defaults for a
+    missing / bad file or key."""
     try:
         with open(path or DIRECTION_FILE) as f:
             d = json.load(f)
-        return {"zero_deg": float(d.get("zero_deg", 0.0)) % 360.0, "mirror": bool(d.get("mirror", False))}
+        return {"zero_deg": float(d.get("zero_deg", 0.0)) % 360.0, "mirror": bool(d.get("mirror", False)),
+                "gain_left": _gain(d.get("gain_left", 1.0)), "gain_right": _gain(d.get("gain_right", 1.0))}
     except (OSError, ValueError, TypeError, AttributeError):
         return dict(DIRECTION_DEFAULT)
 
@@ -158,9 +176,12 @@ class Detector:
 
     def _angle(self, x):
         a0, a1 = self.c.get("camera_angle_range", [180.0, 0.0])
-        if self.direction["mirror"]:
+        dr = self.direction
+        off = x - 0.5                                  # left / right correction (image halves)
+        x = 0.5 + off * (dr.get("gain_left", 1.0) if off < 0 else dr.get("gain_right", 1.0))
+        if dr["mirror"]:
             x = 1.0 - x
-        return (a0 + x * (a1 - a0) + self.direction["zero_deg"]) % 360.0
+        return (a0 + x * (a1 - a0) + dr["zero_deg"]) % 360.0
 
     def _body_scale(self, kp, box):
         """(hip_y, torso length) in pixels, with fallbacks on the box when keypoints are missing."""
@@ -491,7 +512,9 @@ class Detector:
         self._reload_direction()
         self.debug = {"main": None, "wrists": {}}
         c, ctx = self.c, self.ctx
-        persons = [p for p in d.get("persons", []) if (p.get("score") or 0) >= c.get("min_person_score", 0.5)]
+        far = c.get("max_person_distance_m")          # farther = ignored (no depth: kept)
+        persons = [p for p in d.get("persons", []) if (p.get("score") or 0) >= c.get("min_person_score", 0.5)
+                   and not (far and p.get("depth_m") is not None and p["depth_m"] > far)]
         w, h = d.get("size") or (640, 480)
         raw = {n: False for n in self.conds}
         ctx["n_persons"] = len(persons)

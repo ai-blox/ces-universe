@@ -107,8 +107,10 @@ class MotorSink:
       The estimated position is NOT reset from the angle reads (that made the speed jump 4x/s:
       wobble); it only follows the commands.
     - Deadband (deadband_mm): no command while the target is (almost) still (slower than still_mm_s,
-      default 3) and within deadband_mm. A slow steady move (breathe) is tracked every tick: before,
-      it waited for deadband_mm of travel and then caught up = stop-and-go.
+      default 3, for still_hold_s, default 1) and within deadband_mm. A slow steady move (breathe)
+      is tracked every tick: before, it waited for deadband_mm of travel and then caught up =
+      stop-and-go; and without still_hold_s the slow top / bottom of each breath (the outer ring's
+      whole breath is ~ +-10 mm) stopped the motor there, then it caught up with a jerk.
     - Non-finite targets (NaN / inf from an effect) are ignored."""
 
     GUARD_DEG = 5.0
@@ -141,6 +143,7 @@ class MotorSink:
         self.smooth_s = float(s.get("smooth_s", 0.15))        # target low-pass (detection jitter)
         self.deadband_mm = float(s.get("deadband_mm", 1.0))
         self.still_mm_s = float(s.get("still_mm_s", 3.0))     # slower target = "still" (deadband applies)
+        self.still_hold_s = float(s.get("still_hold_s", 1.0))  # ... once it has been that slow this long
         self.recover_deg = float(s.get("recover_deg", 360.0))
         self.recover_dps = int(s.get("recover_dps", 360))
         self.brake_dps_s = float(s.get("brake_dps_s", 8000))
@@ -209,7 +212,7 @@ class MotorSink:
                      dps=max(1, min(65535, round(self.max_speed_mm_s * deg_per_mm))),
                      last=None, errors=0, angle=a, checked=time.time(),
                      want=a, est=a, cmd=a, spd=0.0, t=None, db=self.deadband_mm * deg_per_mm,
-                     still=self.still_mm_s * deg_per_mm,
+                     still=self.still_mm_s * deg_per_mm, slow_t=None,
                      recover=None, brake=brake)
             self.drive[m["id"]] = d
             if out > self.GUARD_DEG:
@@ -335,9 +338,15 @@ class MotorSink:
             d["want"] = deg
             err = deg - d["est"]
             db = d["db"]
-            if abs(v) < d["still"] and abs(err) < db and abs(d["cmd"] - deg) < db:
-                continue          # target (almost) still and close: no tiny moves. A slow but steady
-                                  # move (breathe) is faster than still_mm_s: tracked every tick
+            if abs(v) < d["still"]:
+                d["slow_t"] = d["slow_t"] or now
+            else:
+                d["slow_t"] = None
+            if d["slow_t"] and now - d["slow_t"] >= self.still_hold_s \
+                    and abs(err) < db and abs(d["cmd"] - deg) < db:
+                continue          # target still for still_hold_s and close: no tiny moves. A smooth
+                                  # move (breathe) is slow only for a moment at its top / bottom: it
+                                  # is tracked every tick (else it stopped there, then caught up: jerks)
             cmd = round(min(max(deg + v * self.lead_s, d["lower"]), d["top"]), 2)
             spd = abs(v + err / self.lead_s)       # behind -> faster, ahead -> slower (signed!)
             # never faster than what lets the motor stop before the end it is heading for

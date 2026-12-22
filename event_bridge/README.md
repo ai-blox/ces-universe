@@ -158,6 +158,8 @@ video width / `meta.size[0]` to draw on the video.
    `both_hands_wave` (pulse), `middle_finger`, `finger_gun`, `smile`, `object:<label>` for each label in `watch_objects`.
    Left / right are the person's own sides (a person facing the camera has the left hand on the image right).
    Each change is logged as `EVENT <condition> start|end`.
+   A person farther than `max_person_distance_m` (4 m; their depth, a person without one is kept)
+   is ignored, as if not there: people walking by in the back don't trigger anything.
    Everything follows the **main person**, who sticks: first the largest box, then each frame the
    box overlapping the previous one (IoU >= `main_min_iou` or centre within `main_max_jump` box
    widths), whatever the stream's ids. Lost (pose dropout) = last values held `main_hold_s` (no jump

@@ -12,7 +12,13 @@ DESKTOP_USER=antelao
 CONTAINER=Voyager-SDK
 VERSION=1.6.1
 APP_DIR=/home/ubuntu/voyager-sdk            # inside the container
-APP_CMD="python pose_json_stream.py --sources usb:0:640x480@30 --min-score 0.4 --port 8080 --quiet"
+# The camera is mounted upside down: the SDK turns its picture 180 deg right after the camera
+# (GStreamer videoflip, "rotate180:" source prefix), before pose / objects / depth, so every model,
+# the boxes, the angles, the recordings and the viewers get an upright picture. "" = no rotation;
+# also rotate90:, rotate270:, horizontalflip:, verticalflip: (Voyager SDK source preprocessing).
+CAMERA_ROTATE="rotate180:"
+CAMERA="${CAMERA_ROTATE}usb:0:640x480@30"
+APP_CMD="python pose_json_stream.py --sources $CAMERA --min-score 0.4 --port 8080 --quiet"
 
 # 1. xhost (retry up to ~2 min until weston/Xwayland is up)
 xok=0

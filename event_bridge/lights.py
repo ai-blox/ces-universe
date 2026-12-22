@@ -12,7 +12,8 @@ plays, none = that target is black:
     }
 
 A rule may use "during": "<motor rule name>" instead of "when": it plays while that motor rule plays,
-with the motor rule's clock and params (effect motor_color: the motion as a colour wave).
+with the motor rule's clock and params (effect motor_color: the motion as a colour wave);
+"during": "idle" plays while no motor rule does (the idle effect, e.g. glow_breathe with breathe).
 
 Strip effects give a colour per LED (from its angle, ../led_strip/led_strip.json: count, zero_index,
 direction). Bulb effects give {place: colour}. A place lights only if layout_target.json gives it a
@@ -115,11 +116,80 @@ def motor_color(places, ctx, active, p):
     return {m["id"]: _gradient(stops, fn(m, p["_t"], ctx, mp)) for m in places}, {}
 
 
+LIGHT_BLUE = [[0, 70, 170], [30, 140, 255], [100, 195, 255], [170, 225, 255]]   # sky -> light blue -> ice
+
+
+def glow_breathe(places, ctx, active, p):
+    """Breathing glow, for the idle breathe ("during": "idle", its clock): every bulb brightens
+    as the balls rise and dims as they sink (period_s, same as the motors), plus a slow swell going
+    round the rings, and the shade drifts along `colors` (default light blues), one turn per
+    drift_s, each ring a bit behind the inner one: the colours move.
+    p: period_s (6), drift_s (20), low / high (brightness 0..1, 0.15 / 1.0), colors (stops)."""
+    t = p.get("_t", time.time())
+    period, drift = p.get("period_s", 6.0), p.get("drift_s", 20.0)
+    low, high = p.get("low", 0.15), p.get("high", 1.0)
+    stops = p.get("colors") or LIGHT_BLUE
+    breath = 0.5 + 0.5 * math.sin(2 * math.pi * t / period)         # in step with the breathe effect
+    out = {}
+    for m in places:
+        a = math.radians(m.get("angle_deg", 0.0))
+        lag = m.get("layer", 0) * 0.9
+        swell = 0.5 + 0.5 * math.sin(2 * math.pi * t / (period * 1.7) - a - lag)   # travels round
+        shade = 0.5 + 0.5 * math.sin(2 * math.pi * t / drift - a - lag)
+        k = low + (high - low) * (0.65 * breath + 0.35 * swell)
+        out[m["id"]] = _rgb(_gradient(stops, shade), k)
+    return out, {}
+
+
+_cone = {"a": None, "t": 0.0}            # smoothed direction of the cone
+
+
+def follow_cone(places, ctx, active, p):
+    """A cone of light from the middle outward, pointing at the person (ctx person_angle): a wedge
+    of half-width ~width_deg (soft edge), so it takes 1-2 bulbs of the inner ring and more and more
+    toward the outer ring, like a beam opening up. Pulses run along it from the middle outward
+    (one every pulse_s), the direction follows the person smoothly (smooth_s, shortest way round).
+    p: width_deg (28), color (core, light blue-white), edge (colour at the cone's edge),
+    background (the other bulbs, dim blue; [0,0,0] = off), pulse_s (1.6), pulse (depth 0..1, 0.3),
+    smooth_s (0.25)."""
+    now = time.time()
+    t = p.get("_t", now)
+    a0 = ctx.get("person_angle")
+    bg = _rgb(p.get("background", [0, 8, 35]))
+    if a0 is None:
+        _cone["a"] = None
+        return {m["id"]: bg for m in places}, {}
+    if _cone["a"] is None or now - _cone["t"] > 1.0:
+        _cone["a"] = a0
+    else:
+        dt = now - _cone["t"]
+        k = dt / (p.get("smooth_s", 0.25) + dt)
+        _cone["a"] = (_cone["a"] + k * (((a0 - _cone["a"] + 180) % 360) - 180)) % 360
+    _cone["t"] = now
+    a = _cone["a"]
+    width, pulse_s, depth = p.get("width_deg", 28.0), p.get("pulse_s", 1.6), p.get("pulse", 0.3)
+    core, edge = p.get("color", [170, 225, 255]), p.get("edge", [20, 90, 255])
+    layers = max([m.get("layer", 0) for m in places] or [0]) or 1
+    out = {}
+    for m in places:
+        da = abs(((m.get("angle_deg", 0.0) - a + 180) % 360) - 180)
+        w = math.exp(-(da / width) ** 2)                          # 1 on the axis, ~0.37 at width_deg
+        if w < 0.04:
+            out[m["id"]] = bg
+            continue
+        u = m.get("layer", 0) / layers                            # 0 middle .. 1 outside
+        wave = 0.5 + 0.5 * math.sin(2 * math.pi * (t / pulse_s - u * 0.8))   # runs outward
+        k = w * (1.0 - depth + depth * wave)
+        c = [e + (cc - e) * w for cc, e in zip(core, edge)]      # white-blue core, blue edge
+        out[m["id"]] = tuple(max(int(b + (x - b) * k), 0) for x, b in zip(_rgb(c), bg))
+    return out, {"cone_deg": round(a, 1)}
+
+
 from hunt import hunt_bulbs              # noqa: E402  (the game's colours, see hunt.py)
 from hand_play import hand_play_bulbs    # noqa: E402  (see hand_play.py)
 
 BULB_EFFECTS = {"hand_aim": hand_aim, "motor_color": motor_color, "hunt": hunt_bulbs,
-                "hand_play": hand_play_bulbs}
+                "hand_play": hand_play_bulbs, "glow_breathe": glow_breathe, "follow_cone": follow_cone}
 
 
 # --- DMX map from layout_target.json -------------------------------------------------------------
@@ -173,7 +243,7 @@ class Lights:
                 if r.get("effect") == "motor_color" and "during" not in r:
                     raise SystemExit(f"lights.{tgt} rule {r.get('name')}: motor_color needs \"during\": "
                                      "<motor rule name>")
-                if "during" in r and r["during"] not in {m["name"] for m in cfg.get("rules", [])}:
+                if "during" in r and r["during"] not in {m["name"] for m in cfg.get("rules", [])} | {"idle"}:
                     raise SystemExit(f"lights.{tgt} rule {r.get('name')}: \"during\" {r['during']!r} "
                                      "is not a motor rule name")
         self.playing = {"strip": None, "bulbs": None}        # (rule name, t start)

@@ -36,7 +36,9 @@ The page:
   - Direction (bridge): zero (deg added to the person / hand angles) and mirror (arm sweeps the
     other way round) in ../event_bridge/direction.json; a running bridge picks it up within ~1 s.
     "Zero from my hand": stand in front, raise a hand, give the angle it should point to: the zero
-    is set so that it does. Only that file is written (never config.json / layout / limits).
+    is set so that it does. Left / right correction factors (gain_left / gain_right, 0.2 .. 5):
+    stretch or shrink the angles on each half of the camera image (distortion, AI drift).
+    Only that file is written (never config.json / layout / limits).
   - LED strip (../led_strip, USB 303a:a1b2 at /dev/led_strip): set a range <start> <stop> to a
     colour, all on / off. The port is opened on the first command and kept open (reopened after an
     unplug). Animations come later.
@@ -107,16 +109,27 @@ DIRECTION_PATH = os.path.join(BRIDGE_DIR, "direction.json")     # read by event_
 
 
 # --- bridge direction (zero / mirror) -------------------------------------------------------
+GAIN_RANGE = (0.2, 5.0)       # left / right correction factors (same clamp as the bridge)
+
+
 def load_direction():
     d = load_json(DIRECTION_PATH, {})
+    def gain(v):
+        try:
+            g = float(v)
+        except (TypeError, ValueError):
+            return 1.0
+        return min(max(g, GAIN_RANGE[0]), GAIN_RANGE[1]) if g == g else 1.0
     try:
-        return {"zero_deg": float(d.get("zero_deg", 0.0)) % 360.0, "mirror": bool(d.get("mirror", False))}
+        return {"zero_deg": float(d.get("zero_deg", 0.0)) % 360.0, "mirror": bool(d.get("mirror", False)),
+                "gain_left": gain(d.get("gain_left", 1.0)), "gain_right": gain(d.get("gain_right", 1.0))}
     except (TypeError, ValueError, AttributeError):
-        return {"zero_deg": 0.0, "mirror": False}
+        return {"zero_deg": 0.0, "mirror": False, "gain_left": 1.0, "gain_right": 1.0}
 
 
-def save_direction(zero_deg=None, mirror=None):
-    """Change zero and/or mirror in direction.json (other keys kept), atomically."""
+def save_direction(zero_deg=None, mirror=None, gain_left=None, gain_right=None):
+    """Change zero, mirror and / or the left / right correction factors in direction.json (other
+    keys kept), atomically."""
     d = load_json(DIRECTION_PATH, {})
     d = d if isinstance(d, dict) else {}
     if zero_deg is not None:
@@ -126,6 +139,12 @@ def save_direction(zero_deg=None, mirror=None):
         d["zero_deg"] = round(z % 360.0, 1)
     if mirror is not None:
         d["mirror"] = bool(mirror)
+    for key, v in (("gain_left", gain_left), ("gain_right", gain_right)):
+        if v is not None:
+            g = float(v)
+            if not GAIN_RANGE[0] <= g <= GAIN_RANGE[1]:
+                raise ValueError(f"{key.replace('gain_', '')} factor must be {GAIN_RANGE[0]} .. {GAIN_RANGE[1]}")
+            d[key] = round(g, 3)
     tmp = DIRECTION_PATH + ".tmp"
     with open(tmp, "w") as f:
         json.dump(d, f, indent=2)
@@ -148,7 +167,9 @@ def bridge_live():
             hands[side] = {"angle": round(h["angle"], 1), "height": round(h["height"], 2),
                            "up": f"{side}_hand_up" in on}
     pa = ctx.get("person_angle")
+    px = ctx.get("person_x")
     return {"hands": hands, "person_angle": None if pa is None else round(pa, 1),
+            "person_x": None if px is None else round(px, 3),
             "direction": s.get("direction"), "camera_angle_range": s.get("camera_angle_range"),
             "frame_age_s": s.get("frame_age_s"),
             "motors": sorted({round(m["angle_deg"], 1) for m in s.get("motors", [])})}
@@ -749,8 +770,9 @@ def main():
             rgb = leds.mod.parse_color(str(b.get("color", "off")))
             return leds.set(start, stop, rgb)
         if path == "/api/direction":
-            d = save_direction(b.get("zero_deg"), b.get("mirror"))
-            return f"direction: zero {d['zero_deg']:.1f} deg, mirror {'on' if d['mirror'] else 'off'}"
+            d = save_direction(b.get("zero_deg"), b.get("mirror"), b.get("gain_left"), b.get("gain_right"))
+            return (f"direction: zero {d['zero_deg']:.1f} deg, mirror {'on' if d['mirror'] else 'off'}, "
+                    f"left x{d['gain_left']:.2f}, right x{d['gain_right']:.2f}")
         if path == "/api/direction/from_hand":
             return zero_from_hand(b["target_deg"])
         if path == "/api/job/input":

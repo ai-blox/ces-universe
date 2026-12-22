@@ -114,11 +114,25 @@
    <datalist id="dirangles"></datalist>
    <button id="dirhand" class="pri">Zero from my hand</button>
   </div>
+  <div class="row" style="margin-top:8px">
+   <span class="dim">correction</span>
+   <label class="dim">left × <input type="number" id="dirgl" step="0.05" min="0.2" max="5" value="1" style="width:5em"></label>
+   <button data-gnudge="gain_left:-0.05">−</button><button data-gnudge="gain_left:0.05">+</button>
+   <label class="dim" style="margin-left:14px">right × <input type="number" id="dirgr" step="0.05" min="0.2" max="5" value="1" style="width:5em"></label>
+   <button data-gnudge="gain_right:-0.05">−</button><button data-gnudge="gain_right:0.05">+</button>
+   <button id="dirgset" class="pri">Set</button>
+   <button id="dirgreset">Reset (1, 1)</button>
+  </div>
   <div id="dirlive" style="margin-top:8px;font:12px ui-monospace,monospace"></div>
   <p class="note">Saved in event_bridge/direction.json; the running bridge applies it within ~1 s (no restart).
    <b>mirror</b>: the arm sweeps the other way round (camera seen from behind / body turned). <b>zero</b>: added to
    every person / hand angle. <b>Zero from my hand</b> uses the raised hand the bridge sees now (the higher one if
-   both) and turns the zero so it points at the given angle (motor angles in the list).</p>
+   both) and turns the zero so it points at the given angle (motor angles in the list).
+   <b>correction</b>: factor on the angles of each half of the camera image (left / right as in the video),
+   from its centre: &gt; 1 = a person on that side counts as farther out (more degrees), &lt; 1 = less.
+   For lens distortion, a camera not centred, the AI drifting at the edges. Walk to one side: if the balls
+   lag behind you, raise that side's factor; if they overshoot, lower it. The live line shows where the
+   person is in the image (x, 0 = left edge) and the angle used.</p>
  </section>
 
  <section class="wide">
@@ -294,6 +308,8 @@ async function loadDirection(){
   const r=await api("/api/direction"); DIR=r.direction;
   if(document.activeElement!==$("dirzero")) $("dirzero").value=DIR.zero_deg;
   $("dirmirror").checked=DIR.mirror;
+  if(document.activeElement!==$("dirgl")) $("dirgl").value=DIR.gain_left;
+  if(document.activeElement!==$("dirgr")) $("dirgr").value=DIR.gain_right;
   $("dirst").textContent=r.file?"":"(no direction.json yet: zero 0, no mirror)";
   const L=r.live;
   if(!L){$("dirlive").innerHTML='<span class="dim">bridge not running: no live angles</span>';$("dirhand").disabled=true;return;}
@@ -301,9 +317,15 @@ async function loadDirection(){
     return h?`${s} hand <b style="color:${h.up?"var(--ok)":"var(--dim)"}">${h.angle.toFixed(1)}°</b>${h.up?" (up)":""}`:`${s} hand —`;}).join(" · ");
   let ap="";
   if(!L.direction) ap=' · <span style="color:var(--bad)">the running bridge is too old for zero/mirror: restart it</span>';
-  else if(Math.abs(L.direction.zero_deg-DIR.zero_deg)>0.05||L.direction.mirror!==DIR.mirror)
+  else if(Math.abs(L.direction.zero_deg-DIR.zero_deg)>0.05||L.direction.mirror!==DIR.mirror||
+          (L.direction.gain_left!==undefined&&(Math.abs(L.direction.gain_left-DIR.gain_left)>0.001||
+           Math.abs(L.direction.gain_right-DIR.gain_right)>0.001)))
     ap=' · <span style="color:var(--warn)">bridge not updated yet…</span>';
-  $("dirlive").innerHTML=`${hs} · person ${L.person_angle==null?"—":L.person_angle.toFixed(1)+"°"}`+
+  else if(L.direction.gain_left===undefined&&(DIR.gain_left!==1||DIR.gain_right!==1))
+    ap=' · <span style="color:var(--bad)">the running bridge is too old for the correction: restart it</span>';
+  const side=L.person_x==null?"":` (x ${L.person_x.toFixed(2)}, ${L.person_x<0.5?"left":"right"} side × ${
+    (L.person_x<0.5?DIR.gain_left:DIR.gain_right).toFixed(2)})`;
+  $("dirlive").innerHTML=`${hs} · person ${L.person_angle==null?"—":L.person_angle.toFixed(1)+"°"+side}`+
     (L.frame_age_s!=null&&L.frame_age_s>2?` · <span style="color:var(--warn)">no camera frame for ${L.frame_age_s}s</span>`:"")+ap;
   $("dirhand").disabled=!L.direction||!Object.values(L.hands).some(h=>h.up);
   const opts=(L.motors||[]).map(a=>`<option value="${a}">`).join("");
@@ -315,6 +337,12 @@ $("dirzero").addEventListener("keydown",e=>{if(e.key==="Enter")$("dirset").oncli
 document.querySelectorAll("[data-nudge]").forEach(b=>b.onclick=()=>
   setDirection({zero_deg:(DIR?DIR.zero_deg:0)+(+b.dataset.nudge)}));
 $("dirmirror").onchange=e=>setDirection({mirror:e.target.checked});
+$("dirgset").onclick=()=>setDirection({gain_left:+$("dirgl").value,gain_right:+$("dirgr").value});
+["dirgl","dirgr"].forEach(id=>$(id).addEventListener("keydown",e=>{if(e.key==="Enter")$("dirgset").onclick();}));
+$("dirgreset").onclick=()=>setDirection({gain_left:1,gain_right:1});
+document.querySelectorAll("[data-gnudge]").forEach(b=>b.onclick=()=>{
+  const [k,d]=b.dataset.gnudge.split(":"), cur=DIR?DIR[k]:1;
+  setDirection({[k]:Math.round(Math.min(5,Math.max(0.2,cur+(+d)))*100)/100});});
 $("dirhand").onclick=async()=>{await act("/api/direction/from_hand",{target_deg:+$("dirtarget").value});loadDirection().catch(()=>{});};
 
 // ---------- polling ----------

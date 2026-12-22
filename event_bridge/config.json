@@ -19,6 +19,7 @@
     "off_frames": 8,
     "person_off_frames": 30,
     "min_person_score": 0.5,
+    "max_person_distance_m": 4.0,
     "main_min_iou": 0.2,
     "main_max_jump": 0.5,
     "main_hold_s": 0.7,
@@ -80,13 +81,19 @@
       {"name": "hand play", "during": "hand play", "effect": "hand_play"},
       {"name": "wave colours", "during": "both hands wave", "effect": "motor_color",
        "params": {"colors": [[0, 0, 60], [0, 120, 255], [255, 0, 200]]}},
+      {"name": "follow cone", "during": "follow person", "effect": "follow_cone",
+       "params": {"width_deg": 28, "color": [170, 225, 255], "edge": [20, 90, 255],
+                  "background": [0, 8, 35], "pulse_s": 1.6, "pulse": 0.3, "smooth_s": 0.25}},
       {"name": "hand aim", "when": "person", "effect": "hand_aim",
        "params": {"color": [255, 255, 255], "low": 0.35, "high": 0.9,
-                  "only_raised": false, "background": [0, 0, 60]}}
+                  "only_raised": false, "background": [0, 0, 60]}},
+      {"name": "idle light blue breathing", "during": "idle", "effect": "glow_breathe",
+       "params": {"period_s": 6, "drift_s": 20, "low": 0.15, "high": 1.0,
+                  "colors": [[0, 70, 170], [30, 140, 255], [100, 195, 255], [170, 225, 255]]}}
     ]
   },
 
-  "idle": {"effect": "breathe", "params": {"base": 0.1, "amp": 0.08, "period_s": 6}},
+  "idle": {"effect": "breathe", "params": {"base": 0.16, "amp": 0.12, "period_s": 6}},
 
   "rules": [
     {"name": "someone arrives",  "when": "person",             "mode": "once",  "duration_s": 4, "priority": 30,
