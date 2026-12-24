@@ -14,6 +14,9 @@ plays, none = that target is black:
 A rule may use "during": "<motor rule name>" instead of "when": it plays while that motor rule plays,
 with the motor rule's clock and params (effect motor_color: the motion as a colour wave);
 "during": "idle" plays while no motor rule does (the idle effect, e.g. glow_breathe with breathe).
+"during" may also be a list of names: the rule plays while any of them does. Strip rules take
+"during" too (e.g. the blue spin while idle, comets during the games); the strip runs on one clock,
+so going from one strip rule to another with the same effect does not restart it.
 
 Strip effects give a colour per LED (from its angle, ../led_strip/led_strip.json: count, zero_index,
 direction). Bulb effects give {place: colour}. A place lights only if layout_target.json gives it a
@@ -41,6 +44,12 @@ DMX_DIR = os.path.join(ROOT, "light_bulbs")
 BLACK = (0, 0, 0)
 
 
+def _during(r):
+    """A light rule's "during" as a list: one motor rule name or a list of them (none: [])."""
+    d = r.get("during")
+    return [] if d is None else [d] if isinstance(d, str) else list(d)
+
+
 def _rgb(c, k=1.0):
     return tuple(max(0, min(255, int(round(v * k)))) for v in c)
 
@@ -64,7 +73,76 @@ def solid(a, t, ctx, p):
     return _rgb(p.get("color", (255, 255, 255)))
 
 
-STRIP_EFFECTS = {f.__name__: f for f in (spin, solid)}
+def comets(a, t, ctx, p):
+    """A few short comets of different colours going round, evenly spaced; each takes the next
+    colour of the list every palette_s. Few LEDs lit and capped brightness (the strip heats up):
+    with 24 LEDs, 3 comets and tail_deg 30, about 6 LEDs are on, the brightest at `max`.
+    p: colors, count, period_s, tail_deg, direction (ccw / cw), max (0..1), palette_s."""
+    cols = p.get("colors") or [(255, 0, 160), (0, 200, 255), (255, 120, 0)]
+    n = max(1, int(p.get("count", 3)))
+    s = 1 if p.get("direction", "ccw") == "ccw" else -1
+    step = p.get("_step_deg") or 15.0
+    tail = max(p.get("tail_deg", 30.0), 1.0)
+    shift = int(t / max(p.get("palette_s", 2.5), 0.1))
+    out = [0.0, 0.0, 0.0]
+    for i in range(n):
+        head = s * step * math.floor((360.0 * t / p.get("period_s", 3.0) + i * 360.0 / n) / step)
+        behind = round((s * (head - a)) % 360.0 / step) * step % 360.0
+        k = max(1.0 - behind / tail, 0.0) ** 2
+        if k > 0:
+            c = cols[(i + shift) % len(cols)]
+            out = [max(o, v * k) for o, v in zip(out, c)]
+    return _rgb(out, min(max(p.get("max", 0.55), 0.0), 1.0))
+
+
+def breathe_hands(a, t, ctx, p):
+    """Calm glow: every LED breathes slowly in one colour between low and high (high = the
+    brightness cap, e.g. 0.7: the strip heats up), and each raised hand softly lights the LEDs
+    around its angle. The patch fades in as the hand rises (min_height -> full_height), widens with
+    it (width_deg .. width_max_deg) and has soft edges (cosine falloff); no flicker from the hand
+    speed. Hand colours: hand_colors {"left", "right"}, or, with colors (a list), each hand drifts
+    slowly through the list (a full colour every palette_s, blended, never switched).
+    Lights also eases every LED over time (smooth_s), so nothing pops on or off.
+    p: color, low, high, period_s, hand_colors, colors, palette_s, width_deg, width_max_deg,
+    min_height, full_height, patch (patch strength at full, 0..1)."""
+    lo, hi = p.get("low", 0.3), min(max(p.get("high", 0.7), 0.0), 1.0)
+    u = 0.5 - 0.5 * math.cos(2 * math.pi * t / max(p.get("period_s", 8.0), 0.5))
+    out = [v * (lo + (hi - lo) * u) for v in p.get("color", (0, 30, 255))]
+    hands = (ctx or {}).get("hands") or {}
+    cols = p.get("colors")
+    hc = p.get("hand_colors") or {"left": (0, 200, 255), "right": (140, 80, 255)}
+    w0, w1 = p.get("width_deg", 30.0), p.get("width_max_deg", 90.0)
+    h0, h1 = p.get("min_height", 0.12), p.get("full_height", 0.5)
+    for i, side in enumerate(("left", "right")):
+        h = hands.get(side)
+        if not h or h.get("angle") is None:
+            continue
+        hgt = min(max(h.get("height", 0.0), 0.0), 1.0)
+        w = _smoothstep((hgt - h0) / max(h1 - h0, 1e-6)) * p.get("patch", 0.8)
+        if w <= 0:
+            continue
+        half = 0.5 * (w0 + (w1 - w0) * hgt)
+        d = abs((a - h["angle"] + 180.0) % 360.0 - 180.0)
+        if d >= half:
+            continue
+        k = w * (0.5 + 0.5 * math.cos(math.pi * d / half))          # soft edge
+        if cols:
+            x = t / max(p.get("palette_s", 8.0), 0.1) + i * len(cols) / 2.0
+            c0, c1 = cols[int(x) % len(cols)], cols[(int(x) + 1) % len(cols)]
+            f = _smoothstep(x - int(x))
+            c = [v0 + (v1 - v0) * f for v0, v1 in zip(c0, c1)]
+        else:
+            c = hc.get(side, (255, 255, 255))
+        out = [o * (1 - k) + v * hi * k for o, v in zip(out, c)]   # patch replaces the glow: never above high
+    return _rgb(out)
+
+
+def _smoothstep(x):
+    x = min(max(x, 0.0), 1.0)
+    return x * x * (3 - 2 * x)
+
+
+STRIP_EFFECTS = {f.__name__: f for f in (spin, solid, comets, breathe_hands)}
 
 
 # --- bulb effects: (places, ctx, active, p) -> ({place: (r, g, b)}, info) ----------------------
@@ -243,10 +321,18 @@ class Lights:
                 if r.get("effect") == "motor_color" and "during" not in r:
                     raise SystemExit(f"lights.{tgt} rule {r.get('name')}: motor_color needs \"during\": "
                                      "<motor rule name>")
-                if "during" in r and r["during"] not in {m["name"] for m in cfg.get("rules", [])} | {"idle"}:
-                    raise SystemExit(f"lights.{tgt} rule {r.get('name')}: \"during\" {r['during']!r} "
+                names = {m["name"] for m in cfg.get("rules", [])} | {"idle"}
+                bad = [d for d in _during(r) if d not in names]
+                if bad:
+                    raise SystemExit(f"lights.{tgt} rule {r.get('name')}: \"during\" {bad!r} "
                                      "is not a motor rule name")
         self.playing = {"strip": None, "bulbs": None}        # (rule name, t start)
+        self.t0 = time.time()       # strip clock: runs on across rule changes (a spin never jumps)
+        # strip easing: every LED glides to its new colour over ~strip_smooth_s (0 = off); steps
+        # under strip_min_step (0..255) are not sent, except to land exactly on the target
+        self.strip_smooth_s = float(lc.get("strip_smooth_s", 0.0))
+        self.strip_min_step = int(lc.get("strip_min_step", 2))
+        self._strip_f, self._strip_t = None, None
         self.info = {}
         sys.path.insert(0, LED_DIR)
         import led_strip
@@ -295,24 +381,49 @@ class Lights:
         """First rule of the list that plays: "during" = that motor rule is playing, else "when"
         = that condition is on."""
         r = next((r for r in self.rules[tgt]
-                  if (r["during"] == motor_name if "during" in r else r.get("when") in active)), None)
+                  if (motor_name in _during(r) if "during" in r else r.get("when") in active)), None)
         name = r["name"] if r else None
         if (self.playing[tgt] or (None,))[0] != name:
             self.playing[tgt] = (name, now) if name else None
             self.log(f"LIGHTS {tgt}: {name or 'off'}")
         return r, (now - self.playing[tgt][1]) if r else 0.0
 
+    def _ease_strip(self, target, now):
+        """Glide every LED toward its target colour (time constant strip_smooth_s): hands, colour
+        changes and rule changes fade instead of popping. Changes under strip_min_step are held
+        back (fewer strip commands), but the target itself is always reached."""
+        if self.strip_smooth_s <= 0:
+            return target
+        dt = (now - self._strip_t) if self._strip_t is not None else None
+        self._strip_t = now
+        if self._strip_f is None or len(self._strip_f) != len(target) or dt is None:
+            self._strip_f = [list(map(float, c)) for c in target]
+            return list(target)
+        a = 1.0 - math.exp(-max(dt, 0.0) / self.strip_smooth_s)
+        out = []
+        for i, (f, tg) in enumerate(zip(self._strip_f, target)):
+            for ch in range(3):
+                f[ch] += (tg[ch] - f[ch]) * a
+            q = tuple(int(round(v)) for v in f)
+            prev = self.strip[i] if i < len(self.strip) else None
+            if prev is not None and q != tuple(tg) and max(abs(x - y) for x, y in zip(q, prev)) < self.strip_min_step:
+                q = prev
+            out.append(q)
+        return out
+
     def tick(self, ctx, active, now=None, motor_rule=None, motor_t=0.0):
         """motor_rule / motor_t: the motor rule playing now and its time (for "during" rules)."""
         now = now or time.time()
         mname = motor_rule["name"] if motor_rule else None
-        r, t = self._pick("strip", active, now)
+        r, _ = self._pick("strip", active, now, mname)
         if r:
             fn = STRIP_EFFECTS[r["effect"]]
             p = dict(r.get("params", {}), _step_deg=360.0 / len(self.led_angles))
+            t = now - self.t0       # one clock for every strip rule: person -> idle keeps the spin going
             strip = [fn(a, t, ctx, p) for a in self.led_angles]
         else:
             strip = [BLACK] * len(self.led_angles)
+        strip = self._ease_strip(strip, now)
         r, _ = self._pick("bulbs", active, now, mname)
         dmap = self.dmap.get()
         info = {}

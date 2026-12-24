@@ -72,9 +72,22 @@
 
   "lights": {
     "rate_hz": 20,
+    "strip_smooth_s": 0.6,
+    "strip_min_step": 2,
     "strip": [
-      {"name": "person: blue round", "when": "person", "effect": "spin",
-       "params": {"color": [0, 0, 255], "period_s": 4.0, "tail_deg": 90, "direction": "ccw", "base": 0.0}}
+      {"name": "interaction: blue breathing + coloured hands",
+       "during": ["hand play", "both hands wave", "hunt", "hands up/down", "smile", "middle finger",
+                  "phone shown", "someone arrives"],
+       "effect": "breathe_hands",
+       "params": {"color": [0, 30, 255], "low": 0.3, "high": 0.7, "period_s": 8.0,
+                  "colors": [[120, 70, 255], [0, 190, 220], [220, 80, 170]], "palette_s": 8.0,
+                  "width_deg": 30, "width_max_deg": 90, "patch": 0.8}},
+      {"name": "person: blue breathing + hands", "when": "person", "effect": "breathe_hands",
+       "params": {"color": [0, 30, 255], "low": 0.3, "high": 0.7, "period_s": 8.0,
+                  "hand_colors": {"left": [0, 170, 255], "right": [110, 90, 255]},
+                  "width_deg": 30, "width_max_deg": 75, "patch": 0.7}},
+      {"name": "idle: blue breathing", "during": "idle", "effect": "breathe_hands",
+       "params": {"color": [0, 30, 255], "low": 0.3, "high": 0.7, "period_s": 8.0}}
     ],
     "bulbs": [
       {"name": "hunt", "during": "hunt", "effect": "hunt"},
