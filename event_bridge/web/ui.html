@@ -293,12 +293,19 @@ function renderRec(){
   if(key!==recKey){recKey=key;loadRecs();}
 }
 
+// The bridge reaches the AI on the box itself (127.0.0.1, works with no network); the browser may be
+// on a laptop: same box, so use the address this page was opened with (eth0 or 10.42.0.100).
+function aiBase(u){
+  try{const x=new URL(u); if(["127.0.0.1","localhost","0.0.0.0"].includes(x.hostname)) x.hostname=location.hostname;
+      return x.origin;}
+  catch(e){return u.replace(/\/+$/,"");}
+}
 function render(){
   renderRec();
   $("fps").textContent=S.fps.toFixed(1);
   $("age").textContent=S.frame_age_s==null?"never":S.frame_age_s<1?"live":S.frame_age_s.toFixed(1)+" s ago";
   $("cur").textContent=`${S.current} (${S.current_effect})`;
-  const url=S.axelera_url?`${S.axelera_url}/video/${S.camera}.mjpg`:null;
+  const url=S.axelera_url?`${aiBase(S.axelera_url)}/video/${S.camera}.mjpg`:null;
   const want=$("video").checked&&url;
   if(want&&videoUrl!==url){$("vid").src=url;videoUrl=url;} else if(!want&&videoUrl){$("vid").removeAttribute("src");videoUrl=null;}
   $("vid").style.display=want?"":"none";

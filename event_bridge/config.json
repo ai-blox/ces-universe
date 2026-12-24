@@ -1,5 +1,5 @@
 {
-  "axelera_url": "http://192.168.7.137:8080",
+  "axelera_url": "http://127.0.0.1:8080",
   "sink": {"type": "simulator", "url": "http://127.0.0.1:8000"},
   "layout": null,
   "layer_length_mm": {"0": 265, "1": 205, "2": 85},
